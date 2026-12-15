@@ -83,10 +83,10 @@ const MODELS = [
 /* 注册表                                                                */
 /* ------------------------------------------------------------------ */
 
-test('注册表：默认收编十个目标，目标实现同一组接口', () => {
+test('注册表：默认收编 Magpie + 十个目标，目标实现同一组接口', () => {
   const targets = createTargets();
   assert.deepEqual(targets.map((x) => x.id), [
-    'zcode', 'dsh', 'qoder', 'qoder-cn', 'workbuddy', 'codebuddy', 'pi', 'kimi', 'claude', 'codex',
+    'magpie', 'zcode', 'dsh', 'qoder', 'qoder-cn', 'workbuddy', 'codebuddy', 'pi', 'kimi', 'claude', 'codex',
   ]);
   for (const target of targets) {
     assert.ok(target.label, `${target.id} 要有显示名`);
@@ -105,7 +105,7 @@ test('注册表：overrides 按 id 换掉默认实现（测试塞假目标用的
     install: async () => ({}),
     uninstall: async () => ({}),
   };
-  const [target] = createTargets({ zcode: fake });
+  const target = createTargets({ zcode: fake }).find((x) => x.id === 'zcode');
   assert.equal(target, fake);
 });
 

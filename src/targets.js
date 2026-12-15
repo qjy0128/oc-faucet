@@ -1,5 +1,5 @@
 /**
- * 「接入目标」注册表。
+ * 「接入目标」注册表（Magpie + 10 个 AI 编程客户端，共 11 个）。
  *
  * 每个目标实现同一组接口：
  *   id:      稳定字符串，动作接口靠它找人（ZCode 固定为 'zcode'）
@@ -16,6 +16,7 @@
  *
  * 目标清单即 defaults 数组；新增目标在这里加一行即可。
  */
+import { createMagpieTarget } from './target-magpie.js';
 import { createZcodeTarget } from './target-zcode.js';
 import { createDshTarget } from './target-dsh.js';
 import { createQoderTarget, createQoderCnTarget } from './target-qoder.js';
@@ -32,6 +33,7 @@ import { createCodexTarget } from './target-codex.js';
  */
 export function createTargets(overrides = {}) {
   const defaults = [
+    createMagpieTarget(),
     createZcodeTarget(),
     createDshTarget(),
     createQoderTarget(),

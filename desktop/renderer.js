@@ -1848,7 +1848,8 @@ async function installTarget(target, modelIds) {
   );
   if (skipped > 0) bits.push(`${skipped} 个模型和你手写的条目重名，已让位、没动你的`);
   if (result.disabledBuiltins) bits.push(`顺手摘掉了 ${result.disabledBuiltins} 个借来的模型名`);
-  if (target.id === 'zcode' && result.changed !== false) bits.push('重启 ZCode 生效');
+  if (result.changed !== false && target.id === 'zcode') bits.push('重启 ZCode 生效');
+  if (result.changed !== false && target.id === 'magpie') bits.push('如 Magpie 正在运行，重启或刷新配置后生效');
   note(bits.join('，'), 'ok', action);
   await refreshSnapshot();
 }
