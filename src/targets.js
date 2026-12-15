@@ -13,6 +13,7 @@
  * 两个可选字段给界面用：
  *   protocol      这个目标吃的是桥的哪一种接口（'anthropic' | 'openai' | 'responses'）
  *   selectsModels true 表示写入前让用户勾模型，否则一律写全部可用模型
+ *   preserveContextWindow true 表示写入时保留模型当前生效的上下文窗口，不套用客户端上下文上限（如 Magpie）
  *
  * 目标清单即 defaults 数组；新增目标在这里加一行即可。
  */

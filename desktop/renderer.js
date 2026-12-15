@@ -19,6 +19,10 @@ let openRowId = null;
 const testingIds = new Set();
 const blockingIds = new Set();
 const contextWindowDrafts = new Map();
+// 原生下拉框展开期间暂停重建模型列表，否则轮询快照会把菜单直接销毁
+let openContextSelectModelId = null;
+let openContextSelectTimer = null;
+let pendingListRender = false;
 let hiddenExpanded = false;
 let opencodeInstallPromptShown = false;
 let opencodeWarningDismissed = false;
@@ -530,6 +534,11 @@ function renderLan() {
 const ORDER = { ok: 0, chat: 1, wait: 2, fail: 3 };
 
 function renderList() {
+  if (openContextSelectModelId) {
+    pendingListRender = true;
+    return;
+  }
+  pendingListRender = false;
   const scroller = byId('list');
   const keep = scroller.scrollTop;
   const focusedInput = document.activeElement?.classList?.contains('context-window-input')
@@ -539,6 +548,10 @@ function renderList() {
   const selection = focusedInput
     ? [focusedInput.selectionStart, focusedInput.selectionEnd, focusedInput.selectionDirection]
     : null;
+  const focusedSelect = document.activeElement?.classList?.contains('context-window-select')
+    ? document.activeElement
+    : null;
+  const focusedSelectModelId = focusedSelect?.dataset.modelId;
   const box = byId('rows');
   const frag = document.createDocumentFragment();
 
@@ -656,6 +669,10 @@ function renderList() {
         replacement.setSelectionRange(selection[0], selection[1], selection[2] ?? 'none');
       }
     }
+  } else if (focusedSelectModelId) {
+    const replacement = [...box.querySelectorAll('.context-window-select')]
+      .find((select) => select.dataset.modelId === focusedSelectModelId);
+    replacement?.focus({ preventScroll: true });
   }
 }
 
@@ -811,6 +828,39 @@ function contextWindowEditor(model) {
     ? 'default'
     : (WINDOW_PRESETS.some((preset) => preset.value === current) ? String(current) : 'custom');
   select.value = draft.dirty && draft.preset ? draft.preset : currentPreset;
+  const markSelectOpen = () => {
+    openContextSelectModelId = model.id;
+    clearTimeout(openContextSelectTimer);
+    // 兜底：极端情况下原生菜单关闭事件没有送达，避免列表永远停更
+    openContextSelectTimer = setTimeout(() => {
+      if (openContextSelectModelId !== model.id) return;
+      openContextSelectModelId = null;
+      flushPendingListRender();
+    }, 60_000);
+  };
+  const closeSelect = () => {
+    if (openContextSelectModelId !== model.id) return;
+    openContextSelectModelId = null;
+    clearTimeout(openContextSelectTimer);
+    openContextSelectTimer = null;
+    flushPendingListRender();
+  };
+  const flushPendingListRender = () => {
+    if (!pendingListRender) return;
+    pendingListRender = false;
+    renderList();
+  };
+  select.addEventListener('mousedown', markSelectOpen);
+  select.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      closeSelect();
+      return;
+    }
+    if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(event.key)) {
+      markSelectOpen();
+    }
+  });
+  select.addEventListener('blur', closeSelect);
 
   const input = h('input', 'context-window-input');
   input.id = inputId;
@@ -846,6 +896,10 @@ function contextWindowEditor(model) {
   actions.append(save, restore);
 
   select.addEventListener('change', () => {
+    openContextSelectModelId = null;
+    clearTimeout(openContextSelectTimer);
+    openContextSelectTimer = null;
+    pendingListRender = false;
     if (select.value === 'custom') {
       // 自定义：亮出输入框，预填当前生效值方便微调；之后的输入走原有保存按钮链路。
       // 注意草稿要写 Map 里那份——预设保存成功后草稿会被删除重建，闭包这份可能已过期。

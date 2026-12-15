@@ -1292,7 +1292,10 @@ export class Bridge {
    */
   async #selectedForTarget(target, modelIds) {
     const savedSettings = await settings.readSettings();
-    const usable = this.#applyTargetContextCap(this.getModels(), savedSettings.targetContextCap);
+    const usableModels = this.getModels();
+    const usable = target.preserveContextWindow === true
+      ? usableModels
+      : this.#applyTargetContextCap(usableModels, savedSettings.targetContextCap);
     if (target.selectsModels !== true) return usable;
     const saved = savedSettings.targetModels;
     if (Array.isArray(modelIds)) {

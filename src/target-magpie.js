@@ -151,6 +151,7 @@ export function createMagpieTarget(overrides = {}) {
     label: 'Magpie',
     protocol: 'openai',
     selectsModels: true,
+    preserveContextWindow: true,
 
     detect() {
       const file = providersFile(overrides);

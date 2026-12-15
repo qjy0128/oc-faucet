@@ -906,3 +906,49 @@ test('全量失败汇总随这批模型的后续成功重测更新并最终清�
   app.testApi.receiveSnapshot(app.latestState);
   assert.equal(app.document.getElementById('notice').hidden, true);
 });
+
+test('上下文窗口档位下拉：轮询快照到达时不重建列表，展开的菜单不会消失', async () => {
+  const app = bootRenderer();
+  const { document, calls, testApi } = app;
+  const rows = document.getElementById('rows');
+  const warmup = app.window.oc.setModelContextWindow('warmup', null).catch(() => {});
+  app.rejectFirstSave(new Error('warmup'));
+  await warmup;
+
+  testApi.setSnapshot(app.latestState);
+  testApi.toggle('opencode/demo');
+
+  const select = byClass(rows, 'context-window-select')[0];
+  select.dispatch('mousedown');
+  testApi.setSnapshot({
+    ...app.latestState,
+    models: app.latestState.models.map((model) => ({ ...model, checkedAt: Date.now() + 1 })),
+  });
+  testApi.renderList();
+  assert.equal(byClass(rows, 'context-window-select')[0], select, '下拉框节点应保持原样，不被轮询重画替换');
+
+  select.value = '512000';
+  await select.dispatch('change')[0];
+  assert.deepEqual(calls.at(-1), { id: 'opencode/demo', value: 512000 });
+  assert.notEqual(byClass(rows, 'context-window-select')[0], select, '选择完成后列表恢复重建');
+});
+
+test('上下文窗口档位下拉：失焦后补齐暂停期间的列表更新', () => {
+  const app = bootRenderer();
+  const { document, testApi } = app;
+  const rows = document.getElementById('rows');
+  testApi.setSnapshot(app.latestState);
+  testApi.toggle('opencode/demo');
+
+  const select = byClass(rows, 'context-window-select')[0];
+  select.dispatch('mousedown');
+  testApi.setSnapshot({
+    ...app.latestState,
+    models: app.latestState.models.map((model) => ({ ...model, checkedAt: 123 })) ,
+  });
+  testApi.renderList();
+  assert.equal(byClass(rows, 'context-window-select')[0], select);
+
+  select.dispatch('blur');
+  assert.notEqual(byClass(rows, 'context-window-select')[0], select, '关闭下拉后应补上延迟的列表重建');
+});

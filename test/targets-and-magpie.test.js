@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMagpieTarget, MAGPIE_OWNER, MAGPIE_PROVIDER_ID } from '../src/target-magpie.js';
 import { createTargets } from '../src/targets.js';
+import { Bridge } from '../src/main.js';
 
 test('createTargets registers Magpie plus all 10 AI coding clients', () => {
   const targets = createTargets();
@@ -120,6 +121,68 @@ test('Magpie target refuses to overwrite unmanaged oc-faucet provider entry', as
       /magpie_provider_conflict|没有覆盖/,
     );
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bridge → Magpie：contexts 按 OpenCode 当前生效窗口写入，不被客户端 128k 上限截断', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ocf-magpie-bridge-'));
+  const providersFile = join(dir, 'providers.json');
+  const previousDataDir = process.env.OCF_DATA_DIR;
+  process.env.OCF_DATA_DIR = join(dir, 'data');
+
+  const makeModel = (id, contextWindow) => ({
+    id,
+    providerID: 'opencode',
+    modelID: id.slice('opencode/'.length),
+    name: id,
+    free: true,
+    reasoning: false,
+    images: false,
+    contextWindow,
+    upstreamContextWindow: contextWindow,
+    contextWindowOverride: null,
+  });
+
+  try {
+    const models = [
+      makeModel('opencode/deepseek-v4.1-flash-free', 200_000),
+      makeModel('opencode/hy4-flash-free', 200_000),
+    ];
+    const bridge = new Bridge({ log: () => {}, targets: [createMagpieTarget({ providersFile })] });
+    bridge.state.port = 41982;
+    bridge.state.apiKey = 'ocf-test-key';
+    bridge.state.models = models;
+    for (const model of models) {
+      bridge.state.verdicts.set(model.id, { verdict: 'tool', note: '' });
+    }
+
+    await bridge.installTarget('magpie', {
+      modelIds: ['opencode/deepseek-v4.1-flash-free', 'opencode/hy4-flash-free'],
+    });
+    let raw = JSON.parse(await readFile(providersFile, 'utf8'));
+    let ours = raw.providers.find((entry) => entry.id === MAGPIE_PROVIDER_ID);
+    assert.deepEqual(ours.contexts, {
+      'opencode/deepseek-v4.1-flash-free': 200_000,
+      'opencode/hy4-flash-free': 200_000,
+    });
+
+    // 用户把其中一个模型改到 1M，OpenCode 确认后重写已接入的 Magpie
+    bridge.state.models = bridge.state.models.map((model) =>
+      model.id === 'opencode/deepseek-v4.1-flash-free'
+        ? { ...model, contextWindow: 1_000_000, contextWindowOverride: 1_000_000 }
+        : model,
+    );
+    await bridge.installTarget('magpie');
+    raw = JSON.parse(await readFile(providersFile, 'utf8'));
+    ours = raw.providers.find((entry) => entry.id === MAGPIE_PROVIDER_ID);
+    assert.deepEqual(ours.contexts, {
+      'opencode/deepseek-v4.1-flash-free': 1_000_000,
+      'opencode/hy4-flash-free': 200_000,
+    });
+  } finally {
+    if (previousDataDir === undefined) delete process.env.OCF_DATA_DIR;
+    else process.env.OCF_DATA_DIR = previousDataDir;
     await rm(dir, { recursive: true, force: true });
   }
 });

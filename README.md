@@ -10,8 +10,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS（Apple Silicon） | `OC.Faucet-1.0.17-arm64.dmg` | 双击打开，把 `OC Faucet.app` 拖进「应用程序」 |
-| Windows（64 位） | `OC.Faucet.Setup.1.0.17.exe` | 双击安装 |
+| macOS（Apple Silicon） | `OC.Faucet-1.0.18-arm64.dmg` | 双击打开，把 `OC Faucet.app` 拖进「应用程序」 |
+| Windows（64 位） | `OC.Faucet.Setup.1.0.18.exe` | 双击安装 |
 
 macOS 首次打开说明：安装包使用临时签名，没有 Apple 公证票据，首次从网络下载后打开可能被系统拦截。先尝试打开一次，再到「系统设置 → 隐私与安全性」中对 OC Faucet 选择「仍要打开」。这只允许当前应用继续运行，不需要关闭系统整体防护；请只对可信来源的安装包操作。具体可参考 [Apple 关于安全地打开应用的说明](https://support.apple.com/zh-cn/102445)。临时签名不等同于 Developer ID 签名或公证。
 
@@ -35,7 +35,7 @@ npm start         # 或只跑后台服务
 2. **检测全部**：逐个真发请求体检（消耗少量免费额度），结论缓存 6 小时；失败的模型每 10 分钟自动重测，免费池几分钟一换，挂掉的模型随时可能翻案；
 3. **一键接入**：在目标区点「写入」，把体检通过的模型写进对应工具的配置（Magpie 会先让你勾选要写入的模型），重启该工具后模型出现在选择列表；「移除」只摘 OC Faucet 自己写的条目。
 
-Magpie 接入细节：点 Magpie 一行的「写入」并确认勾选后，OC Faucet 会在 `~/.config/magpie/providers.json` 里新增 id 为 `oc-faucet` 的自定义供应商（名称为 OC Faucet，包含 chat / responses / anthropic 三个本机地址、密钥与模型清单），并把应用图标同步到 `~/.config/magpie/icons/`。已有其它供应商、分组和手写配置都会保留；若 `providers.json` 里已有不属于 OC Faucet 的同名 `oc-faucet` 条目，会拒绝覆盖。写入后重启或刷新 Magpie 即可看到该供应商。
+Magpie 接入细节：点 Magpie 一行的「写入」并确认勾选后，OC Faucet 会在 `~/.config/magpie/providers.json` 里新增 id 为 `oc-faucet` 的自定义供应商（名称为 OC Faucet，包含 chat / responses / anthropic 三个本机地址、密钥与模型清单），并把应用图标同步到 `~/.config/magpie/icons/`。已有其它供应商、分组和手写配置都会保留；若 `providers.json` 里已有不属于 OC Faucet 的同名 `oc-faucet` 条目，会拒绝覆盖。写入后重启或刷新 Magpie 即可看到该供应商。Magpie 的模型上下文上限按 OpenCode 当前实际生效的窗口写入（默认值或你在面板里调整后的值，例如 200K / 1M），不套用其它客户端的 128K 默认上限。
 4. 右下角状态栏：复制**转发口地址**和**密钥**、重启/关闭服务。
 
 给不支持自动写入的客户端手动接入时，三件套：Base URL `http://127.0.0.1:41982`（OpenAI 兼容客户端加 `/v1`）、API Key 用面板上的密钥、模型 ID 用模型清单里的 id。
