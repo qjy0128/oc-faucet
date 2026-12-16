@@ -109,8 +109,10 @@ const DEFAULTS = {
   targetModels: {},
   // 按模型 ID 屏蔽的模型（支持完整 `provider/model` 或简写 `model`）
   blockedModels: [],
-  // 同步给各接入工具（如 ZCode / Claude / Codex）的上下文上限，防止客户端长期不压缩上下文耗光免费额度；null 表示不限制
-  targetContextCap: 128000,
+  // 同步给各接入工具（如 ZCode / Claude / Codex）的上下文上限；默认按模型原生窗口写入，
+  // 只有显式配置过上限才封顶（旧配置里等于 128000 的默认值会在读取时自动迁移为不限制）
+  targetContextCap: null,
+  targetContextCapExplicit: false,
   // 显式开启时才把本机 OpenCode auth.json 里的 `opencode` 条目同步进隔离环境；绝不带入其它供应商凭据
   shareOpencodeAuth: false,
   // 自动检测本机 OpenCode CLI 的新版并升级（官方 `opencode upgrade`；显式指定过路径的不动）
@@ -232,6 +234,10 @@ function sanitize(s) {
       if (ids.length) targetModels[id] = ids;
     }
   }
+  // 旧版本把 128000 当默认值写进了 settings.json。没有显式标记就说明用户
+  // 从没改过它，按新默认“原生窗口”处理；显式设过 128000 的仍然照办。
+  const legacyDefaultCap = s.targetContextCap === 128000 && s.targetContextCapExplicit !== true;
+  const capSource = legacyDefaultCap ? null : s.targetContextCap;
   return {
     port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULTS.port,
     probeConcurrency:
@@ -245,7 +251,8 @@ function sanitize(s) {
     modelContextWindowPending,
     targetModels,
     blockedModels: sanitizeBlockedModels(s.blockedModels),
-    targetContextCap: sanitizeTargetContextCap(s.targetContextCap, DEFAULTS.targetContextCap),
+    targetContextCap: sanitizeTargetContextCap(capSource, DEFAULTS.targetContextCap),
+    targetContextCapExplicit: s.targetContextCapExplicit === true,
     shareOpencodeAuth: typeof s.shareOpencodeAuth === 'boolean' ? s.shareOpencodeAuth : DEFAULTS.shareOpencodeAuth,
     opencodeAutoUpdate: typeof s.opencodeAutoUpdate === 'boolean' ? s.opencodeAutoUpdate : DEFAULTS.opencodeAutoUpdate,
   };

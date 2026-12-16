@@ -764,7 +764,7 @@ function contextWindowText(value) {
   return Number.isSafeInteger(value) && value > 0 ? `${value.toLocaleString()} tokens` : '未声明';
 }
 
-/** 勾选框显示接入工具实际会拿到的窗口，口径与 Bridge #modelsForTarget 一致。 */
+/** 勾选框显示接入工具实际会拿到的窗口：原生窗口优先，仅显式配置的客户端上限才收紧。 */
 function targetWindowText(model, target) {
   const hasOverride = Number.isSafeInteger(model.contextWindowOverride) && model.contextWindowOverride > 0;
   let value = Number.isSafeInteger(model.contextWindowEffective) && model.contextWindowEffective > 0

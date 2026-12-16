@@ -1,7 +1,7 @@
 /**
  * 客户端上下文上限保护、受控本机 OpenCode 登录态复用、客户端版本指纹及面板 UI 接线测试：
- *   1. settings.js 默认 targetContextCap=128000 / shareOpencodeAuth=false 与边界校验；
- *   2. Bridge 对未单设上限的大窗口模型（如 400k）在写入目标前收紧到 targetContextCap，保留显式 contextWindowOverride 与展示值，填 0 取消上限；
+ *   1. settings.js 默认 targetContextCap=null（原生窗口）/ shareOpencodeAuth=false，旧 128000 自动迁移，显式配置仍生效；
+ *   2. Bridge 默认按原生窗口写入，只有显式配置 targetContextCap 才收紧（如 400k → 128k），保留显式 contextWindowOverride，填 0 取消上限；
  *   3. opencode-auth.js 只提取与同步 auth.json 里的 `opencode` 条目，绝不泄漏 openai/anthropic 等第三方付费 Key，禁用即清理；
  *   4. zen-impersonate.js 客户端版本升级到 2.2.7（OPENCODE_USER_AGENT === 'opencode/latest/2.2.7/cli'）；
  *   5. desktop/index.html / style.css / renderer.js / webui.js 冷却标签、上下文上限输入框与登录态共享开关接线。
@@ -40,19 +40,26 @@ function isolateDataDir(t) {
   return dir;
 }
 
-test('settings：targetContextCap 默认 128000、支持 0/null 关闭、shareOpencodeAuth 默认 false', async (t) => {
+test('settings：targetContextCap 默认不限制、旧 128000 自动迁移、显式配置仍生效', async (t) => {
   isolateDataDir(t);
 
   assert.equal(sanitizeTargetContextCap(0), null);
   assert.equal(sanitizeTargetContextCap(null), null);
+  assert.equal(sanitizeTargetContextCap(undefined), null);
   assert.equal(sanitizeTargetContextCap(65536), 65536);
   assert.equal(sanitizeTargetContextCap(512, 128000), 128000);
   assert.equal(sanitizeTargetContextCap(99_999_999, 128000), 128000);
 
   const initial = await readSettings();
-  assert.equal(initial.targetContextCap, 128000);
+  assert.equal(initial.targetContextCap, null);
   assert.equal(initial.shareOpencodeAuth, false);
 
+  const legacy = await writeSettings({ targetContextCap: 128000 });
+  assert.equal(legacy.targetContextCap, null, '旧配置里没标记过的 128000 应视为历史默认值');
+  const explicit = await writeSettings({ targetContextCap: 128000, targetContextCapExplicit: true });
+  assert.equal(explicit.targetContextCap, 128000, '用户显式设过 128000 时仍要照办');
+
+  await writeSettings({ targetContextCap: null });
   const updated = await writeSettings({ targetContextCap: 65536, shareOpencodeAuth: true });
   assert.equal(updated.targetContextCap, 65536);
   assert.equal(updated.shareOpencodeAuth, true);
@@ -61,7 +68,7 @@ test('settings：targetContextCap 默认 128000、支持 0/null 关闭、shareOp
   assert.equal(disabled.targetContextCap, null);
 });
 
-test('Bridge targetContextCap：同步写入目标时默认封顶 128k，保留显式 contextWindowOverride，填 0 放开', async (t) => {
+test('Bridge targetContextCap：默认按原生窗口写入，显式配置后才封顶，填 0 取消', async (t) => {
   isolateDataDir(t);
 
   const installedBatches = [];
@@ -113,17 +120,25 @@ test('Bridge targetContextCap：同步写入目标时默认封顶 128k，保留�
 
   await bridge.installTarget('fake-cap-target');
   assert.deepEqual(installedBatches[0], [
-    { id: 'opencode/big-context-free', contextWindow: 128_000 },
+    { id: 'opencode/big-context-free', contextWindow: 400_000 },
     { id: 'opencode/custom-override-free', contextWindow: 256_000 },
   ]);
 
   // 面板快照仍展示原始上游上限 400_000，不被截断误导
   assert.equal(bridge.snapshot().models.find((m) => m.id === bigModel.id).contextWindow, 400_000);
 
-  // 关闭上限限制后重装，拿到全量 400_000
-  await bridge.saveSettings({ targetContextCap: 0 });
+  // 显式配置上限后才收紧，且不影响用户单独设过的窗口
+  await bridge.saveSettings({ targetContextCap: 128000 });
   await bridge.installTarget('fake-cap-target');
   assert.deepEqual(installedBatches[1], [
+    { id: 'opencode/big-context-free', contextWindow: 128_000 },
+    { id: 'opencode/custom-override-free', contextWindow: 256_000 },
+  ]);
+
+  // 取消上限后重装，回到原生 400_000
+  await bridge.saveSettings({ targetContextCap: 0 });
+  await bridge.installTarget('fake-cap-target');
+  assert.deepEqual(installedBatches[2], [
     { id: 'opencode/big-context-free', contextWindow: 400_000 },
     { id: 'opencode/custom-override-free', contextWindow: 256_000 },
   ]);
@@ -176,9 +191,16 @@ test('Bridge 写入目标：显式 override 优先于上游实值，勾选框预
   await bridge.installTarget('claude');
   assert.deepEqual(batches.at(-1).models, [
     { id: overridden.id, contextWindow: 1_000_000 },
-    { id: plain.id, contextWindow: 128_000 },
+    { id: plain.id, contextWindow: 1_048_576 },
   ]);
   assert.equal(bridge.snapshot().models.find((m) => m.id === overridden.id).contextWindowEffective, 1_000_000);
+
+  await bridge.saveSettings({ targetContextCap: 128000 });
+  await bridge.installTarget('claude');
+  assert.deepEqual(batches.at(-1).models, [
+    { id: overridden.id, contextWindow: 1_000_000 },
+    { id: plain.id, contextWindow: 128_000 },
+  ], '显式配置上限后才封顶，且不影响 override');
 
   await bridge.installTarget('magpie');
   assert.deepEqual(batches.at(-1).models, [

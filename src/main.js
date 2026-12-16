@@ -152,7 +152,7 @@ export class Bridge {
       mode: 'embedded',
       models: [], // 全部模型（含未通过及被屏蔽的）
       blockedModels: [], // 已按模型 ID 屏蔽的规则列表
-      targetContextCap: 128000, // 同步给各接入工具的默认上下文上限（防客户端长期不压缩上下文）
+      targetContextCap: null, // 默认按模型原生窗口写入；显式设置过的上限才收紧
       shareOpencodeAuth: false, // 默认严格隔离；显式开启时才同步本机 opencode 登录态
       verdicts: new Map(), // modelId -> {verdict, note, checkedAt, elapsedMs, cached}
       port: null,
@@ -1334,8 +1334,8 @@ export class Bridge {
 
   /**
    * 把模型变成「接入工具实际会拿到的形状」：显式设过的窗口优先；没有设的
-   * 用上游当前值，并按默认上限收紧，促使其更早触发压缩、少烧免费额度。
-   * 界面预览与真实写入都走这里，不能一边说 1m 一边写 200k。
+   * 用上游当前值，只有显式配置过客户端上限才收紧。界面预览与真实写入都走
+   * 这里，不能一边说 1m 一边写 200k。
    */
   #modelsForTarget(models, { cap = null } = {}) {
     return models.map((model) => {
@@ -1926,7 +1926,11 @@ export class Bridge {
     }
     const previousCap = this.state.targetContextCap;
     const previousShareAuth = this.state.shareOpencodeAuth;
-    const saved = await settings.writeSettings(patch);
+    // 显式配置过上限就打标记，避免与旧版本遗留的 128000 默认值混淆。
+    const settingsPatch = patch && Object.hasOwn(patch, 'targetContextCap')
+      ? { ...patch, targetContextCapExplicit: true }
+      : patch;
+    const saved = await settings.writeSettings(settingsPatch);
     this.state.blockedModels = [...(saved.blockedModels ?? [])];
     this.state.targetContextCap = saved.targetContextCap ?? null;
     this.state.shareOpencodeAuth = saved.shareOpencodeAuth === true;

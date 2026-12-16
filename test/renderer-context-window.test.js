@@ -545,7 +545,19 @@ test('目标勾选区：窗口显示接入工具实际拿到的值（override �
     '128,000 tokens',
   ]);
 
-  // Magpie 这类目标不套 128k 上限，预览要与真实写入一致。
+  // 先收起已展开的勾选区，再验证未显式配置上限时按原生窗口展示。
+  app.document.getElementById('targets').querySelector('.target-picker-actions').children.at(-1).dispatch('click');
+  app.testApi.setSnapshot({ ...state, targetContextCap: null });
+  app.testApi.renderTargets();
+  app.document.getElementById('targets').querySelector('.target-row').querySelectorAll('button')[0].dispatch('click');
+  items = app.document.getElementById('targets').querySelectorAll('.target-picker-item');
+  assert.deepEqual(items.map((item) => item.children[2].textContent), [
+    '1,000,000 tokens',
+    '1,048,576 tokens',
+  ]);
+
+  // Magpie 这类目标不套上限，预览要与真实写入一致。
+  app.document.getElementById('targets').querySelector('.target-picker-actions').children.at(-1).dispatch('click');
   const magpieState = {
     ...state,
     targets: [{
