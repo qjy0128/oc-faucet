@@ -764,6 +764,21 @@ function contextWindowText(value) {
   return Number.isSafeInteger(value) && value > 0 ? `${value.toLocaleString()} tokens` : '未声明';
 }
 
+/** 勾选框显示接入工具实际会拿到的窗口，口径与 Bridge #modelsForTarget 一致。 */
+function targetWindowText(model, target) {
+  const hasOverride = Number.isSafeInteger(model.contextWindowOverride) && model.contextWindowOverride > 0;
+  let value = Number.isSafeInteger(model.contextWindowEffective) && model.contextWindowEffective > 0
+    ? model.contextWindowEffective
+    : hasOverride ? model.contextWindowOverride : model.contextWindow;
+  if (!hasOverride && target?.preserveContextWindow !== true) {
+    const cap = Number.isSafeInteger(snapshot.targetContextCap) && snapshot.targetContextCap > 0
+      ? snapshot.targetContextCap
+      : null;
+    if (cap && Number.isFinite(value) && value > cap) value = cap;
+  }
+  return Number.isSafeInteger(value) && value > 0 ? `${value.toLocaleString()} tokens` : '窗口未申报';
+}
+
 function upstreamContextWindowText(value) {
   if (value === null || value === undefined) return '未声明';
   if (Number.isSafeInteger(value) && value > 0) return `${value.toLocaleString()} tokens`;
@@ -1379,10 +1394,8 @@ function targetPicker(target, usableCount, locked) {
       const confirm = box.querySelector('.target-picker-confirm');
       if (confirm) confirm.disabled = locked || checked.size === 0;
     });
-    const window = Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0
-      ? `${model.contextWindow.toLocaleString()} tokens`
-      : '窗口未申报';
-    label.append(box2, h('span', 'target-picker-name', model.name || model.id), h('span', 'target-picker-window', window));
+    const windowText = targetWindowText(model, target);
+    label.append(box2, h('span', 'target-picker-name', model.name || model.id), h('span', 'target-picker-window', windowText));
     list.append(label);
   }
   box.append(list);

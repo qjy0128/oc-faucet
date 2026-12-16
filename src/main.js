@@ -91,6 +91,14 @@ function usableContextLimit(baseline, context) {
     : null;
 }
 
+/** 用户显式设过的窗口优先；否则用上游此刻实际返回的窗口。 */
+function effectiveContextWindow(model) {
+  const override = model?.contextWindowOverride;
+  if (Number.isSafeInteger(override) && override > 0) return override;
+  const actual = model?.contextWindow;
+  return Number.isSafeInteger(actual) && actual > 0 ? actual : null;
+}
+
 export class Bridge {
   constructor({
     log = () => {},
@@ -206,6 +214,8 @@ export class Bridge {
       upstreamContextWindow: model.upstreamContextWindow ?? model.contextWindow ?? null,
       contextWindowOverride: model.contextWindowOverride ?? null,
       contextWindow: model.contextWindow ?? model.upstreamContextWindow ?? null,
+      // 接入工具实际会拿到的窗口：显式 override 优先，哪怕上游此刻还没确认。
+      contextWindowEffective: effectiveContextWindow(model),
       contextWindowPending: model.contextWindowPending === true,
       deprecated: model.deprecated,
       supportedEfforts: r.supportedEfforts,
@@ -1302,6 +1312,8 @@ export class Bridge {
         models,
         // 界面靠这个标记决定「写入」是直接写还是先让用户勾模型
         selectsModels: target.selectsModels === true,
+        // Magpie 等目标要照实写窗口，面板的窗口预览也得按同一口径显示
+        ...(target.preserveContextWindow === true ? { preserveContextWindow: true } : {}),
         ...(target.selectsModels === true
           ? { selectedModelIds: Array.isArray(savedSelections?.[target.id]) ? [...savedSelections[target.id]] : null }
           : {}),
@@ -1321,15 +1333,17 @@ export class Bridge {
   }
 
   /**
-   * 为无单独覆写的模型收紧写给外部客户端的上下文上限，促使其更早触发压缩，
-   * 避免单轮十万级 Token 连续重放把免费日限额迅速耗光。用户显式指定过的单模型窗口照旧保留。
+   * 把模型变成「接入工具实际会拿到的形状」：显式设过的窗口优先；没有设的
+   * 用上游当前值，并按默认上限收紧，促使其更早触发压缩、少烧免费额度。
+   * 界面预览与真实写入都走这里，不能一边说 1m 一边写 200k。
    */
-  #applyTargetContextCap(models, cap) {
-    if (!Number.isInteger(cap) || cap <= 0) return models;
-    return models.map((m) => {
-      if (m?.contextWindowOverride != null) return m;
-      if (!Number.isFinite(m?.contextWindow) || m.contextWindow <= cap) return m;
-      return { ...m, contextWindow: cap };
+  #modelsForTarget(models, { cap = null } = {}) {
+    return models.map((model) => {
+      const window = effectiveContextWindow(model);
+      if (window === null) return model;
+      const hasOverride = Number.isSafeInteger(model?.contextWindowOverride) && model.contextWindowOverride > 0;
+      const capped = !hasOverride && Number.isInteger(cap) && cap > 0 && window > cap ? cap : window;
+      return capped === model?.contextWindow ? model : { ...model, contextWindow: capped };
     });
   }
 
@@ -1342,8 +1356,8 @@ export class Bridge {
     const savedSettings = await settings.readSettings();
     const usableModels = this.getModels();
     const usable = target.preserveContextWindow === true
-      ? usableModels
-      : this.#applyTargetContextCap(usableModels, savedSettings.targetContextCap);
+      ? this.#modelsForTarget(usableModels)
+      : this.#modelsForTarget(usableModels, { cap: savedSettings.targetContextCap });
     if (target.selectsModels !== true) return usable;
     const saved = savedSettings.targetModels;
     if (Array.isArray(modelIds)) {

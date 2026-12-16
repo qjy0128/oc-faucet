@@ -511,6 +511,58 @@ test('目标勾选区：展开、改勾、确认后只把勾中的模型写进�
   assert.notEqual(installs.at(-1).id, undefined);
 });
 
+test('目标勾选区：窗口显示接入工具实际拿到的值（override 优先、无 override 才封顶）', () => {
+  const app = bootRenderer();
+  const overridden = {
+    ...app.latestState.models[0],
+    id: 'opencode/deepseek-v4.1-flash-free',
+    name: 'DeepSeek V4.1 Flash',
+    contextWindow: 200_000,
+    contextWindowOverride: 1_000_000,
+    contextWindowEffective: 1_000_000,
+  };
+  const plain = {
+    ...app.latestState.models[0],
+    id: 'opencode/hy4-flash-free',
+    name: 'Hy4 Flash',
+    contextWindow: 1_048_576,
+    contextWindowOverride: null,
+    contextWindowEffective: 1_048_576,
+  };
+  const state = {
+    phase: 'ready',
+    targetContextCap: 128_000,
+    models: [overridden, plain],
+    targets: [{ id: 'claude', label: 'Claude Code', detected: true, written: false, selectsModels: true }],
+  };
+  app.testApi.setSnapshot(state);
+  app.testApi.renderTargets();
+
+  app.document.getElementById('targets').querySelector('.target-row').querySelectorAll('button')[0].dispatch('click');
+  let items = app.document.getElementById('targets').querySelectorAll('.target-picker-item');
+  assert.deepEqual(items.map((item) => item.children[2].textContent), [
+    '1,000,000 tokens',
+    '128,000 tokens',
+  ]);
+
+  // Magpie 这类目标不套 128k 上限，预览要与真实写入一致。
+  const magpieState = {
+    ...state,
+    targets: [{
+      id: 'magpie', label: 'Magpie', detected: true, written: false,
+      selectsModels: true, preserveContextWindow: true,
+    }],
+  };
+  app.testApi.setSnapshot(magpieState);
+  app.testApi.renderTargets();
+  app.document.getElementById('targets').querySelector('.target-row').querySelectorAll('button')[0].dispatch('click');
+  items = app.document.getElementById('targets').querySelectorAll('.target-picker-item');
+  assert.deepEqual(items.map((item) => item.children[2].textContent), [
+    '1,000,000 tokens',
+    '1,048,576 tokens',
+  ]);
+});
+
 test('目标勾选区：已有保存选择时只默认勾选保存的模型', () => {
   const app = bootRenderer();
   const first = { ...app.latestState.models[0] };

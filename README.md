@@ -10,8 +10,8 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS（Apple Silicon） | `OC.Faucet-1.0.19-arm64.dmg` | 双击打开，把 `OC Faucet.app` 拖进「应用程序」 |
-| Windows（64 位） | `OC.Faucet.Setup.1.0.19.exe` | 双击安装 |
+| macOS（Apple Silicon） | `OC.Faucet-1.0.20-arm64.dmg` | 双击打开，把 `OC Faucet.app` 拖进「应用程序」 |
+| Windows（64 位） | `OC.Faucet.Setup.1.0.20.exe` | 双击安装 |
 
 macOS 首次打开说明：安装包使用临时签名，没有 Apple 公证票据，首次从网络下载后打开可能被系统拦截。先尝试打开一次，再到「系统设置 → 隐私与安全性」中对 OC Faucet 选择「仍要打开」。这只允许当前应用继续运行，不需要关闭系统整体防护；请只对可信来源的安装包操作。具体可参考 [Apple 关于安全地打开应用的说明](https://support.apple.com/zh-cn/102445)。临时签名不等同于 Developer ID 签名或公证。
 

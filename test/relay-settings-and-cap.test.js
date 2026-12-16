@@ -129,6 +129,64 @@ test('Bridge targetContextCap：同步写入目标时默认封顶 128k，保留�
   ]);
 });
 
+test('Bridge 写入目标：显式 override 优先于上游实值，勾选框预览与真实写入同口径', async (t) => {
+  isolateDataDir(t);
+
+  const batches = [];
+  const makeTarget = (id, preserveContextWindow = false) => ({
+    id,
+    label: id,
+    preserveContextWindow,
+    detect: () => true,
+    status: async () => ({ written: false, models: [] }),
+    install: async (models) => {
+      batches.push({ id, models: models.map((m) => ({ id: m.id, contextWindow: m.contextWindow })) });
+      return { changed: true, added: models.length };
+    },
+    uninstall: async () => ({ removed: 0, changed: false }),
+  });
+
+  const overridden = {
+    id: 'opencode/deepseek-v4.1-flash-free',
+    providerID: 'opencode',
+    modelID: 'deepseek-v4.1-flash-free',
+    name: 'DeepSeek V4.1 Flash',
+    contextWindow: 200_000, // OpenCode 此刻的实际值
+    contextWindowOverride: 1_000_000, // 用户设置的目标值
+  };
+  const plain = {
+    id: 'opencode/hy4-flash-free',
+    providerID: 'opencode',
+    modelID: 'hy4-flash-free',
+    name: 'Hy4 Flash',
+    contextWindow: 1_048_576,
+  };
+  const bridge = new Bridge({ log: () => {}, targets: [makeTarget('claude'), makeTarget('magpie', true)] });
+  bridge.state.port = 41982;
+  bridge.state.apiKey = 'test-key';
+  bridge.state.models = [overridden, plain];
+  for (const model of [overridden, plain]) {
+    bridge.state.verdicts.set(model.id, { verdict: 'tool', note: '' });
+  }
+  await writeSettings({
+    modelContextWindows: { [overridden.id]: 1_000_000 },
+    modelContextWindowOriginals: { [overridden.id]: { context: 200_000, output: 32_000 } },
+  });
+
+  await bridge.installTarget('claude');
+  assert.deepEqual(batches.at(-1).models, [
+    { id: overridden.id, contextWindow: 1_000_000 },
+    { id: plain.id, contextWindow: 128_000 },
+  ]);
+  assert.equal(bridge.snapshot().models.find((m) => m.id === overridden.id).contextWindowEffective, 1_000_000);
+
+  await bridge.installTarget('magpie');
+  assert.deepEqual(batches.at(-1).models, [
+    { id: overridden.id, contextWindow: 1_000_000 },
+    { id: plain.id, contextWindow: 1_048_576 },
+  ]);
+});
+
 test('opencode-auth：严格仅复制 opencode 登录条目，绝不泄漏第三方 Key，关闭即清理', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'oc-auth-sync-'));
   const nativeAuth = join(dir, 'native-auth.json');
