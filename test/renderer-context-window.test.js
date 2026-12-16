@@ -390,6 +390,37 @@ test('上下文窗口档位下拉：预设即存、默认即恢复、自定义�
   assert.deepEqual(calls.at(-1), { id: 'opencode/demo', value: null });
 });
 
+test('伪装模式：保存成功的提示不再要求 OpenCode 确认', async () => {
+  const app = bootRenderer();
+  const warmup = app.window.oc.setModelContextWindow('warmup', null).catch(() => {});
+  app.rejectFirstSave(new Error('warmup'));
+  await warmup;
+
+  app.latestState = { ...app.latestState, mode: 'masquerade' };
+  app.window.oc.setModelContextWindow = async (id, value) => {
+    app.calls.push({ id, value });
+    app.latestState = {
+      ...app.latestState,
+      models: [{
+        ...app.latestState.models[0],
+        contextWindowOverride: value,
+        contextWindowPending: false,
+      }],
+    };
+  };
+  app.window.oc.getState = async () => ({ ...app.latestState, mode: 'masquerade' });
+  app.testApi.setSnapshot(app.latestState);
+  app.testApi.toggle('opencode/demo');
+
+  const select = byClass(app.document.getElementById('rows'), 'context-window-select')[0];
+  select.value = '1000000';
+  await select.dispatch('change')[0];
+
+  assert.deepEqual(app.calls.at(-1), { id: 'opencode/demo', value: 1_000_000 });
+  assert.match(app.document.getElementById('notice').textContent, /伪装模式无需 OpenCode 配置/);
+  assert.equal(app.document.getElementById('notice').classList.contains('is-error'), false);
+});
+
 test('上下文窗口档位下拉：非预设存量值回填为自定义档并显示原值', async () => {
   const app = bootRenderer();
   const { document, testApi } = app;

@@ -68,23 +68,41 @@ function fakeTarget({ written = false, failInstalls = 0 } = {}) {
   };
 }
 
-function contextBridge({ limits = ORIGINAL, target, mode = 'normal' } = {}) {
+function contextBridge({
+  limits = ORIGINAL,
+  target,
+  mode = 'normal',
+  bridgeMode = 'embedded',
+  isolate = true,
+  staleAfterSet = 0,
+} = {}) {
   let currentLimits = { ...limits };
   let nextMode = mode;
+  let staleCalls = 0;
   const writes = [];
-  const bridge = new Bridge({ log: () => {}, targets: target ? [target.target ?? target] : [] });
+  const bridge = new Bridge({
+    log: () => {},
+    targets: target ? [target.target ?? target] : [],
+    contextWindowConfirmAttempts: 5,
+    contextWindowConfirmDelayMs: 0,
+  });
+  bridge.state.mode = bridgeMode;
   bridge.client = {
     ready: true,
-    isolate: true,
-    providers: async () => providers(currentLimits),
+    isolate,
+    providers: async () => providers(staleCalls > 0 ? (staleCalls -= 1, ORIGINAL) : currentLimits),
     setModelContextWindows: async (entries) => {
       writes.push(structuredClone(entries));
+      if (isolate === false) {
+        throw new BridgeError('伪装模式没有 OpenCode 配置可写', 409, 'context_window_unsupported_mode');
+      }
       const currentMode = nextMode;
       nextMode = 'normal';
       if (currentMode === 'reject') {
         throw new BridgeError('假 OpenCode 拒绝配置', 502, 'upstream_config_error');
       }
       if (currentMode !== 'no-apply') currentLimits = { ...entries[0].limit };
+      if (currentMode !== 'no-apply') staleCalls = staleAfterSet;
       if (currentMode === 'dispose-failure') {
         throw new BridgeError('假 dispose 失败', 502, 'upstream_dispose_error');
       }
@@ -340,4 +358,149 @@ test('通用设置接口：拒绝绕过模型专用操作修改上下文数据',
     (error) => error.code === 'context_window_requires_model_action',
   );
   assert.deepEqual((await settings.readSettings()).modelContextWindows, {});
+});
+
+test('伪装模式：本机保存并同步接入工具，不需要 OpenCode 确认也不假报失败', async (t) => {
+  await withSettingsDir(t, 'oc-model-context-zen-');
+  const target = fakeTarget({ written: true });
+  const fixture = contextBridge({ bridgeMode: 'masquerade', isolate: false, target });
+  fixture.bridge.server = {};
+  await fixture.bridge.refresh();
+
+  const result = await fixture.bridge.setModelContextWindow(MODEL_ID, 1_000_000);
+  assert.deepEqual(result, { ok: true, mode: 'masquerade', synced: 'local' });
+  assert.deepEqual(fixture.writes, [], '伪装模式不能再去写不存在的 OpenCode 配置');
+  assert.equal(target.installCalls, 1, '已写入的接入工具要按新窗口重写');
+
+  const saved = await settings.readSettings();
+  assert.equal(saved.modelContextWindows[MODEL_ID], 1_000_000);
+  assert.deepEqual(saved.modelContextWindowOriginals[MODEL_ID], ORIGINAL);
+  assert.equal(saved.modelContextWindowPending[MODEL_ID], undefined, '没有 OpenCode 可确认，不该留下永久 pending');
+  const [view] = fixture.bridge.snapshot().models;
+  assert.equal(view.contextWindowOverride, 1_000_000);
+  assert.equal(view.contextWindow, 1_000_000);
+  assert.equal(view.contextWindowPending, false);
+
+  await fixture.bridge.refresh();
+  const [refreshed] = fixture.bridge.snapshot().models;
+  assert.equal(refreshed.contextWindowOverride, 1_000_000, '快照刷新后本机保存值不能丢');
+  assert.equal(refreshed.contextWindow, 1_000_000);
+  assert.equal(refreshed.contextWindowPending, false);
+});
+
+test('内嵌模式：OpenCode 目录晚一拍刷新时轮询确认，不因缓存未刷新假报失败', async (t) => {
+  await withSettingsDir(t, 'oc-model-context-reload-');
+  const fixture = contextBridge({ staleAfterSet: 1 });
+  await fixture.bridge.refresh();
+
+  await fixture.bridge.setModelContextWindow(MODEL_ID, 1_000_000);
+
+  assert.equal(fixture.writes.length, 1);
+  const saved = await settings.readSettings();
+  assert.equal(saved.modelContextWindows[MODEL_ID], 1_000_000);
+  assert.deepEqual(saved.modelContextWindowPending, {});
+  const [view] = fixture.bridge.snapshot().models;
+  assert.equal(view.contextWindow, 1_000_000);
+  assert.equal(view.contextWindowPending, false);
+});
+
+test('内嵌模式：OpenCode 自动补出可选 input 字段不应判为未同步', async (t) => {
+  await withSettingsDir(t, 'oc-model-context-input-');
+  const fixture = contextBridge();
+  const originalProviders = fixture.bridge.client.providers;
+  const originalSet = fixture.bridge.client.setModelContextWindows;
+  let fillInput = false;
+  fixture.bridge.client.providers = async () => {
+    const raw = await originalProviders();
+    if (!fillInput) return raw;
+    return {
+      providers: raw.providers.map((provider) => ({
+        ...provider,
+        models: Object.fromEntries(Object.entries(provider.models).map(([id, model]) => [
+          id,
+          { ...model, limit: { ...model.limit, input: model.limit.context } },
+        ])),
+      })),
+    };
+  };
+  fixture.bridge.client.setModelContextWindows = async (entries) => {
+    await originalSet(entries);
+    fillInput = true;
+  };
+  await fixture.bridge.refresh();
+
+  await fixture.bridge.setModelContextWindow(MODEL_ID, 1_000_000);
+
+  const saved = await settings.readSettings();
+  assert.equal(saved.modelContextWindows[MODEL_ID], 1_000_000);
+  assert.deepEqual(saved.modelContextWindowPending, {});
+  const [view] = fixture.bridge.snapshot().models;
+  assert.equal(view.contextWindow, 1_000_000);
+  assert.equal(view.contextWindowPending, false);
+});
+
+test('切换后重试：伪装模式保存的窗口切回内嵌时重放，首次未生效可再保存确认', async (t) => {
+  await withSettingsDir(t, 'oc-model-context-switch-');
+  await settings.writeSettings({ upstreamMode: 'masquerade' });
+
+  function modeClient(label, { applyFailures = 0 } = {}) {
+    let current = { ...ORIGINAL };
+    let failures = applyFailures;
+    const writes = [];
+    return {
+      label,
+      ready: true,
+      isolate: label === 'embedded',
+      baseUrl: `fake://${label}`,
+      writes,
+      async start() { this.ready = true; },
+      async stop() { this.ready = false; },
+      async providers() { return providers(current); },
+      async setModelContextWindows(entries) {
+        writes.push(structuredClone(entries));
+        if (failures > 0) {
+          failures -= 1;
+          return;
+        }
+        current = { ...entries[0].limit };
+      },
+      get limits() { return current; },
+    };
+  }
+  const masqueradeClient = modeClient('masquerade');
+  const embeddedClient = modeClient('embedded', { applyFailures: 1 });
+  const bridge = new Bridge({
+    log: () => {},
+    targets: [],
+    contextWindowConfirmAttempts: 2,
+    contextWindowConfirmDelayMs: 0,
+    makeClient: (mode) => mode === 'masquerade' ? masqueradeClient : embeddedClient,
+  });
+  bridge.state.mode = 'masquerade';
+  bridge.client = masqueradeClient;
+  bridge.state.phase = 'ready';
+  bridge.state.upstream = { ready: true, baseUrl: masqueradeClient.baseUrl };
+  await bridge.refresh();
+
+  await bridge.setModelContextWindow(MODEL_ID, 1_000_000);
+  assert.deepEqual(masqueradeClient.writes, []);
+  assert.equal(embeddedClient.limits.context, 200_000, '伪装模式保存不应偷偷改内嵌 OpenCode');
+  assert.equal((await settings.readSettings()).modelContextWindows[MODEL_ID], 1_000_000);
+
+  await bridge.setUpstreamMode('embedded');
+  assert.equal(bridge.state.mode, 'embedded');
+  assert.equal(embeddedClient.writes.length, 1, '切回内嵌必须重放本机保存的窗口');
+  let saved = await settings.readSettings();
+  assert.equal(saved.modelContextWindows[MODEL_ID], 1_000_000, '重放失败时本机设置不能被清掉');
+  let [view] = bridge.snapshot().models;
+  assert.equal(view.contextWindowPending, true, '重放没生效时界面要显示待同步');
+
+  await bridge.setModelContextWindow(MODEL_ID, 1_000_000);
+  assert.equal(embeddedClient.writes.length, 2, '切换后重试要再次写上游');
+  assert.equal(embeddedClient.limits.context, 1_000_000);
+  saved = await settings.readSettings();
+  assert.deepEqual(saved.modelContextWindowPending, {});
+  [view] = bridge.snapshot().models;
+  assert.equal(view.contextWindow, 1_000_000);
+  assert.equal(view.contextWindowPending, false);
 });

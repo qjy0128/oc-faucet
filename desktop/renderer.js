@@ -998,6 +998,8 @@ async function saveContextWindow(id, value) {
   const updatedModel = snapshot.models?.find((model) => model.id === id);
   if (updatedModel?.contextWindowPending) {
     note('窗口设置已记录，但还没全部同步；请重试保存或恢复默认', 'error', action);
+  } else if (snapshot.mode === 'masquerade') {
+    note(value === null ? '已恢复上游默认上下文窗口' : '上下文窗口已保存到本机并同步到接入工具（伪装模式无需 OpenCode 配置）', 'ok', action);
   } else {
     note(value === null ? '已恢复上游默认上下文窗口' : '上下文窗口已保存', 'ok', action);
   }

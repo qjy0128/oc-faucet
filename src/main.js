@@ -67,13 +67,21 @@ function contextLimitFor(baseline, context) {
   };
 }
 
-/** 比较 OpenCode 实际返回的 context/input/output，包含字段是否缺省。 */
+/**
+ * 比较 OpenCode 实际返回的 context/output（以及显式写过的 input）。
+ *
+ * input 是可选字段：OpenCode v2 在 reload 后可能自动补出 input，而用户第一次
+ * 保存时记录的 original 只有 context/output。此时只要 context/output 一致就
+ * 视为同步成功，不能因为“多了一个 input 键”假报失败；反之若我们明确写过
+ * input，就必须严格要求它一致，恢复默认值时不能偷偷放宽。
+ */
 function contextLimitsMatch(actual, expected) {
-  return ['context', 'input', 'output'].every((key) => {
-    const expectedHas = Object.hasOwn(expected, key);
-    const actualHas = Object.hasOwn(actual ?? {}, key);
-    return expectedHas === actualHas && (!expectedHas || actual[key] === expected[key]);
-  });
+  const live = actual ?? {};
+  for (const key of ['context', 'output']) {
+    if (!Object.hasOwn(expected, key) || live[key] !== expected[key]) return false;
+  }
+  if (Object.hasOwn(expected, 'input') && live.input !== expected.input) return false;
+  return true;
 }
 
 function usableContextLimit(baseline, context) {
@@ -84,7 +92,15 @@ function usableContextLimit(baseline, context) {
 }
 
 export class Bridge {
-  constructor({ log = () => {}, targets, makeClient, autoRetryIntervalMs, inspectOpencode } = {}) {
+  constructor({
+    log = () => {},
+    targets,
+    makeClient,
+    autoRetryIntervalMs,
+    inspectOpencode,
+    contextWindowConfirmAttempts,
+    contextWindowConfirmDelayMs,
+  } = {}) {
     this.log = log;
     this.client = null;
     this.server = null;
@@ -113,6 +129,13 @@ export class Bridge {
     // 失败自动重试的节奏（默认 30 分钟，避免后台静默探活频繁消耗共享免费池日限额；测试可调小）
     this.autoRetryIntervalMs =
       Number.isFinite(autoRetryIntervalMs) && autoRetryIntervalMs > 0 ? autoRetryIntervalMs : 30 * 60 * 1000;
+    // OpenCode v2 reload 后模型目录可能晚一拍才刷新；有限次轮询避免把“还没读到”当“没写进去”。
+    this.contextWindowConfirmAttempts =
+      Number.isSafeInteger(contextWindowConfirmAttempts) && contextWindowConfirmAttempts > 0
+        ? contextWindowConfirmAttempts : 6;
+    this.contextWindowConfirmDelayMs =
+      Number.isFinite(contextWindowConfirmDelayMs) && contextWindowConfirmDelayMs >= 0
+        ? contextWindowConfirmDelayMs : 200;
     this.state = {
       phase: 'idle', // idle | starting | ready | probing | error
       error: null,
@@ -641,8 +664,18 @@ export class Bridge {
     // 热切换不经过 start()：内嵌方案在这里补排 OpenCode 自动更新巡检；切去伪装则停掉
     if (mode === 'embedded') this.#opencodeUpdater.schedule(15_000);
     else this.#opencodeUpdater.cancel();
+    if (mode === 'embedded') {
+      // start() 才会重放本机上下文设置；热切回来必须补做，否则伪装模式保存的
+      // 窗口和之前没同步成功的 pending 永远到不了新起的 OpenCode。
+      try {
+        await this.#applyPersistedContextWindows();
+      } catch (error) {
+        this.log(`切回内嵌方案后重放上下文设置失败：${error?.message ?? error}；本机设置已保留，稍后会重试。`);
+      }
+    }
     try {
       const restored = await this.restore();
+      if (mode === 'embedded') await this.#syncPendingContextWindowTargets();
       const available = this.getModels().length;
       this.log(`已切换到${mode === 'masquerade' ? '伪装' : '内嵌'}方案，可用模型 ${available} 个${restored ? `（其中 ${restored} 个来自该方案上次的体检结论）` : ''}。`);
     } catch (error) {
@@ -922,11 +955,10 @@ export class Bridge {
       // 水龙头只放 OpenCode 官方那家的免费模型；用户在 OpenCode 里另外配的供应商
       //（阿里、OpenAI、智谱……）花的是他自己的钱，不该替他决定（见 faucetModels）。
       this.state.models = faucetModels(all).map((model) => {
-        const override = canUseOverrides ? settingsNow.modelContextWindows[model.id] ?? null : null;
+        // 伪装模式没有 OpenCode 可写，但本机保存的窗口仍要展示与同步给接入工具。
+        const override = settingsNow.modelContextWindows[model.id] ?? null;
         const pending = canUseOverrides && Object.hasOwn(settingsNow.modelContextWindowPending, model.id);
-        const upstreamLimits = canUseOverrides
-          ? settingsNow.modelContextWindowOriginals[model.id] ?? model.upstreamLimits
-          : model.upstreamLimits;
+        const upstreamLimits = settingsNow.modelContextWindowOriginals[model.id] ?? model.upstreamLimits;
         const upstreamContextWindow = upstreamLimits.context ?? model.contextWindow ?? null;
         const desiredContext = pending ? settingsNow.modelContextWindowPending[model.id] : override;
         const expected = desiredContext === null
@@ -940,8 +972,9 @@ export class Bridge {
           upstreamLimits: { ...model.upstreamLimits },
           upstreamContextWindow,
           contextWindowOverride: override,
-          // 只展示 OpenCode 当前实际返回的窗口；本机保存的目标值可能还没同步成功。
-          contextWindow: model.contextWindow,
+          // 内嵌模式只展示 OpenCode 实际生效值；伪装模式没有第二处配置可确认，
+          // 本机保存值就是最终生效值，不能显示成“还没同步”。
+          contextWindow: canUseOverrides ? model.contextWindow : (override ?? model.contextWindow),
           contextWindowPending,
         };
       });
@@ -993,6 +1026,23 @@ export class Bridge {
     return null;
   }
 
+  /**
+   * 写完 OpenCode 后确认新限制真的出现在模型目录里。
+   * v2 的 /api/location/reload 可能先返回、目录缓存晚一点才更新，所以只在
+   * 有限次数内重试；超过仍不一致才是真正的同步失败。
+   */
+  async #confirmContextWindow(id, expected) {
+    let last = null;
+    for (let attempt = 0; attempt < this.contextWindowConfirmAttempts; attempt += 1) {
+      last = collectModels(await this.client.providers()).find((item) => item.id === id) ?? null;
+      if (last && contextLimitsMatch(last.upstreamLimits, expected)) return last;
+      if (attempt + 1 < this.contextWindowConfirmAttempts && this.contextWindowConfirmDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.contextWindowConfirmDelayMs));
+      }
+    }
+    return null;
+  }
+
   /** 启动时把已保存的期望值重新写回隔离 OpenCode，确保升级或异常退出后仍生效。 */
   async #applyPersistedContextWindows() {
     if (!this.client || this.client.isolate === false) return;
@@ -1034,10 +1084,8 @@ export class Bridge {
     if (!entries.length) return;
 
     await this.client.setModelContextWindows(entries);
-    const after = new Map(collectModels(await this.client.providers()).map((model) => [model.id, model]));
     for (const [id, expected] of expectedById) {
-      const updated = after.get(id);
-      if (!updated || !contextLimitsMatch(updated.upstreamLimits, expected)) {
+      if (!await this.#confirmContextWindow(id, expected)) {
         throw new BridgeError(
           `OpenCode 没有确认模型 ${id} 的上下文限制已生效；本机仍保留设置，稍后会重试。`,
           502,
@@ -1636,10 +1684,11 @@ export class Bridge {
   }
 
   /**
-   * 修改单个模型的上下文上限。null 会恢复第一次修改前 OpenCode 返回的原始限制。
+   * 修改单个模型的上下文上限。null 会恢复第一次修改前上游返回的原始限制。
    *
    * 先落盘期望值和原始限制，再写 OpenCode：如果应用在中途退出，下次启动会重放期望值；
-   * 上游明确拒绝时则撤回本地期望值，避免界面把失败当成功。
+   * 上游明确拒绝时则撤回本地期望值，避免界面把失败当成功。伪装模式没有 OpenCode
+   * 配置可写，保存本机设置与已写入工具即为完成，切回内嵌时会重放并确认。
    */
   async setModelContextWindow(id, value) {
     if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) {
@@ -1655,14 +1704,10 @@ export class Bridge {
       throw new BridgeError('只能修改 OpenCode 官方免费池里的模型。', 400, 'invalid_context_window_model');
     }
     if (!this.client?.ready) throw new BridgeError('OpenCode 还没起来，暂时不能保存模型上下文长度。', 503, 'not_ready');
-    if (this.state.mode === 'masquerade') {
-      throw new BridgeError(
-        '伪装模式由内置 Bun 侧车直连 zen，没有可修改的模型上下文设置。切回内嵌方案后再改。',
-        409,
-        'context_window_unsupported_mode',
-      );
-    }
-    if (this.client.isolate === false) {
+    // 伪装模式没有 OpenCode 全局配置可写：保存本机设置并同步已写入工具即可，
+    // 不能再像以前那样把“没有 OpenCode 配置”当成保存失败。
+    const canSyncOpenCode = this.state.mode !== 'masquerade' && this.client.isolate !== false;
+    if (this.state.mode !== 'masquerade' && this.client.isolate === false) {
       throw new BridgeError('当前 OpenCode 没有运行在隔离目录里，不能安全改它的全局模型设置。', 409, 'context_window_requires_isolation');
     }
 
@@ -1718,54 +1763,50 @@ export class Bridge {
       this.state.models = this.state.models.map((item) => item.id === id ? pendingView : item);
 
       const limit = contextLimitFor(baseline, value);
-      let actualModel;
-      try {
-        await this.client.setModelContextWindows([{ modelID: parsed.modelID, limit }]);
-        actualModel = collectModels(await this.client.providers()).find((item) => item.id === id);
-        if (!actualModel || !contextLimitsMatch(actualModel.upstreamLimits, limit)) {
-          if (actualModel) {
-            this.state.models = this.state.models.map((item) => item.id === id ? {
-              ...pendingView,
-              upstreamLimits: actualModel.upstreamLimits,
-              contextWindow: actualModel.contextWindow,
-            } : item);
-          }
-          throw new BridgeError(
-            'OpenCode 没有确认新的上下文限制已经生效。设置已保留，稍后可以重试。',
-            502,
-            'context_window_sync_unconfirmed',
-          );
-        }
-      } catch (error) {
-        if (error?.code === 'upstream_config_error') {
-          try {
-            await settings.writeSettings({
-              modelContextWindows: current.modelContextWindows,
-              modelContextWindowOriginals: current.modelContextWindowOriginals,
-              modelContextWindowPending: current.modelContextWindowPending,
-            });
-            this.state.models = this.state.models.map((item) => item.id === id ? model : item);
-          } catch (rollbackError) {
+      let actualModel = null;
+      if (canSyncOpenCode) {
+        try {
+          await this.client.setModelContextWindows([{ modelID: parsed.modelID, limit }]);
+          actualModel = await this.#confirmContextWindow(id, limit);
+          if (!actualModel) {
             throw new BridgeError(
-              `OpenCode 拒绝了这次修改，本机设置回滚也失败了：${rollbackError?.message ?? rollbackError}。请重试保存。`,
-              500,
-              'context_window_rollback_failed',
+              'OpenCode 没有确认新的上下文限制已经生效。设置已保留，稍后可以重试。',
+              502,
+              'context_window_sync_unconfirmed',
             );
           }
-          throw error;
+        } catch (error) {
+          if (error?.code === 'upstream_config_error') {
+            try {
+              await settings.writeSettings({
+                modelContextWindows: current.modelContextWindows,
+                modelContextWindowOriginals: current.modelContextWindowOriginals,
+                modelContextWindowPending: current.modelContextWindowPending,
+              });
+              this.state.models = this.state.models.map((item) => item.id === id ? model : item);
+            } catch (rollbackError) {
+              throw new BridgeError(
+                `OpenCode 拒绝了这次修改，本机设置回滚也失败了：${rollbackError?.message ?? rollbackError}。请重试保存。`,
+                500,
+                'context_window_rollback_failed',
+              );
+            }
+            throw error;
+          }
+          throw new BridgeError(
+            `上下文长度已记入本机，但 OpenCode 这次没有确认同步成功；重试保存，或下次启动时会自动重试。原因：${error?.message ?? error}`,
+            502,
+            'context_window_sync_failed',
+          );
         }
-        throw new BridgeError(
-          `上下文长度已记入本机，但 OpenCode 这次没有确认同步成功；重试保存，或下次启动时会自动重试。原因：${error?.message ?? error}`,
-          502,
-          'context_window_sync_failed',
-        );
       }
 
       const pendingModel = {
         ...model,
-        upstreamLimits: actualModel.upstreamLimits,
+        upstreamLimits: actualModel?.upstreamLimits ?? model.upstreamLimits,
         upstreamContextWindow: baseline.context,
-        contextWindow: actualModel.contextWindow,
+        // 伪装模式没有 OpenCode 返回值；本机保存值就是接入工具实际拿到的窗口。
+        contextWindow: actualModel?.contextWindow ?? (value ?? baseline.context),
         // 恢复完成前保留旧值，让界面仍能提供再次恢复的入口。
         contextWindowOverride: value === null ? currentOverride : value,
         contextWindowPending: true,
@@ -1776,7 +1817,7 @@ export class Bridge {
         const failures = await this.#syncWrittenTargets();
         if (failures.length) {
           throw new BridgeError(
-            `OpenCode 已确认上下文限制生效，但这些已接入工具的配置没能全部重写：${failures.join('；')}。保存意图已保留，再点保存或恢复会重试。`,
+            `${canSyncOpenCode ? 'OpenCode 已确认上下文限制生效' : '上下文窗口已记入本机'}，但这些已接入工具的配置没能全部重写：${failures.join('；')}。保存意图已保留，再点保存或恢复会重试。`,
             500,
             'context_window_target_sync_failed',
           );
@@ -1799,12 +1840,15 @@ export class Bridge {
 
       const finalModel = {
         ...pendingModel,
-        upstreamContextWindow: value === null ? actualModel.contextWindow : baseline.context,
+        upstreamContextWindow: value === null
+          ? (actualModel?.contextWindow ?? baseline.context)
+          : baseline.context,
+        contextWindow: actualModel?.contextWindow ?? (value ?? baseline.context),
         contextWindowOverride: value,
         contextWindowPending: false,
       };
       this.state.models = this.state.models.map((item) => item.id === id ? finalModel : item);
-      return { ok: true };
+      return { ok: true, mode: this.state.mode, synced: canSyncOpenCode ? 'opencode' : 'local' };
     } finally {
       this.contextWindowChangeInFlight = false;
       const resolve = this.resolveContextWindowChange;
