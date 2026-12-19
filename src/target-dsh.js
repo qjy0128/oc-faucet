@@ -1,8 +1,9 @@
 /**
  * DSH（DeepSeek Harness）接入目标。
  *
- * DSH 是 DeepSeek 官方的桌面 AI 编程应用（Electron）。它的自定义供应商配置在
+ * DSH 桌面版和 Web 版的自定义供应商配置分别在
  *   ~/.dsh/profiles/desktop/cordis.patch.yml
+ *   ~/.dsh/profiles/web/cordis.patch.yml
  * 这个文件顶层是一个 YAML 数组，元素形如 `- id: <插件id> / name: <npm包名> / config: {...}`，
  * 用户自定义供应商挂在 `id: llm-pi-ai`（包名 '@deepseek-ai/dsh-llm-pi-ai'）的
  * `config.providers` 字典下。
@@ -12,8 +13,9 @@
  *   # >>> oc-faucet >>>
  *   ...（完整的一个 llm-pi-ai 数组元素，内含 providers.oc-faucet）...
  *   # <<< oc-faucet <<<
- * install：块已存在就整块替换，不存在就追加到文件尾；
- * uninstall：整块删除；
+ * install：块已存在就整块替换，不存在就追加到文件尾；遇到 DSH 的空数组模板时替换 `[]`，
+ *         并在受管块里记录原行，卸载时恢复；
+ * uninstall：整块删除或恢复空数组模板；
  * 除此之外的内容逐字节保留——DSH 自己写的、用户手写的（哪怕也是 llm-pi-ai 节）都不动，
  * 不合并、不搬迁。
  *
@@ -21,11 +23,11 @@
  * 内容没变不写盘、文件权限 0600。另外因为 DSH 可能和我们同时改这个文件，写之前会重读
  * 一遍：发现外部动过，就在对方的最新内容上重新套块，绝不回滚对方的改动。
  *
- * 路径注入：环境变量 OCF_DSH_PATCH 可覆盖补丁文件路径（测试用），调用时现读。
+ * 路径：DSH_HOME 默认 ~/.dsh；OCF_DSH_PATCH / OCF_DSH_WEB_PATCH 分别覆盖两版文件路径，调用时现读。
  */
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { BridgeError } from './errors.js';
 import { describeReasoning } from './efforts.js';
@@ -34,6 +36,7 @@ import { assertInstallArgs, writeTextIfChanged } from './target-helpers.js';
 /** 受管块的标记注释。改这两个值等于换身份，旧块会被当成别人的。 */
 const BLOCK_BEGIN = '# >>> oc-faucet >>>';
 const BLOCK_END = '# <<< oc-faucet <<<';
+const RESTORE_EMPTY_ARRAY = '# oc-faucet: restore-empty-array: ';
 
 /** 自定义供应商要挂的插件节 id 与包名（DSH 的约定，逐字照抄） */
 const PLUGIN_ID = 'llm-pi-ai';
@@ -42,9 +45,65 @@ const PLUGIN_NAME = '@deepseek-ai/dsh-llm-pi-ai';
 /** 我们在 providers 字典下的键名 */
 const PROVIDER_KEY = 'oc-faucet';
 
+/** DSH_HOME 默认指向 ~/.dsh；支持常见的 ~ 与 ~/ 子路径写法。 */
+function dshHome() {
+  const configured = process.env.DSH_HOME;
+  if (!configured || !configured.trim()) return join(homedir(), '.dsh');
+  if (configured === '~') return homedir();
+  if (/^~[\\/]/.test(configured)) return join(homedir(), configured.slice(2));
+  return resolve(configured);
+}
+
 /** DSH 补丁文件的默认路径 */
-function defaultPatchPath() {
-  return join(homedir(), '.dsh', 'profiles', 'desktop', 'cordis.patch.yml');
+function defaultPatchPath(profile) {
+  return join(dshHome(), 'profiles', profile, 'cordis.patch.yml');
+}
+
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function restoreLineFromBlock(lines, found) {
+  const marker = lines.slice(found.start, found.end + 1)
+    .find((line) => line.startsWith(RESTORE_EMPTY_ARRAY));
+  if (!marker) return null;
+  try {
+    const saved = JSON.parse(marker.slice(RESTORE_EMPTY_ARRAY.length));
+    return typeof saved === 'string' && /^[ \t]*\[\][ \t]*\r?$/.test(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function withRestoreLine(blockLines, savedLine) {
+  if (savedLine === null) return blockLines;
+  const crlf = blockLines[0].endsWith('\r');
+  return [blockLines[0], `${RESTORE_EMPTY_ARRAY}${JSON.stringify(savedLine)}${crlf ? '\r' : ''}`, ...blockLines.slice(1)];
+}
+
+/** 只识别由空白、注释和一行 [] 构成的 DSH 初始模板。 */
+function emptyArrayTemplate(lines) {
+  let found = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (found === -1 && trimmed === '[]') {
+      found = i;
+      continue;
+    }
+    return null;
+  }
+  if (found === -1) return null;
+  return { index: found, line: lines[found] };
+}
+
+function blockLines(block, crlf) {
+  return block.split('\n').map((line) => line + (crlf ? '\r' : ''));
 }
 
 /**
@@ -142,16 +201,27 @@ function locateBlock(lines, { strict = false } = {}) {
 function spliceInstall(content, block) {
   const lines = content === '' ? [] : content.split('\n');
   const found = locateBlock(lines, { strict: true });
-  const blockLines = block.split('\n');
+  let managedLines;
   if (found) {
-    lines.splice(found.start, found.end - found.start + 1, ...blockLines);
+    const saved = restoreLineFromBlock(lines, found);
+    managedLines = withRestoreLine(blockLines(block, lines[found.start].endsWith('\r')), saved);
+    lines.splice(found.start, found.end - found.start + 1, ...managedLines);
+    return lines.join('\n');
+  }
+  const emptyArray = emptyArrayTemplate(lines);
+  if (emptyArray) {
+    const crlf = emptyArray.line.endsWith('\r');
+    managedLines = withRestoreLine(blockLines(block, crlf), emptyArray.line);
+    lines.splice(emptyArray.index, 1, ...managedLines);
     return lines.join('\n');
   }
   // 追加到文件尾：先摘掉「结尾换行」split 出来的空尾巴，再由 join 统一补换行。
   // 这样无论前文末尾有没有换行，块都紧跟前文，整个文件以单个换行收尾，
   // uninstall 摘掉块之后才能逐字节回到安装前的原文。
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  lines.push(...blockLines, '');
+  const crlf = lines.length > 0 && lines[lines.length - 1].endsWith('\r');
+  managedLines = blockLines(block, crlf);
+  lines.push(...managedLines, '');
   return lines.join('\n');
 }
 
@@ -160,7 +230,14 @@ function spliceUninstall(content) {
   const lines = content.split('\n');
   const found = locateBlock(lines, { strict: true });
   if (!found) return { text: content, removed: false };
-  lines.splice(found.start, found.end - found.start + 1);
+  const saved = restoreLineFromBlock(lines, found);
+  const remainingIsComments = lines.every((line, index) => (
+    (index >= found.start && index <= found.end)
+    || !line.trim()
+    || line.trimStart().startsWith('#')
+  ));
+  const restoreLine = saved && remainingIsComments ? saved : null;
+  lines.splice(found.start, found.end - found.start + 1, ...(restoreLine === null ? [] : [restoreLine]));
   return { text: lines.join('\n'), removed: true };
 }
 
@@ -209,8 +286,8 @@ async function readStatus(file) {
   return { written: true, models: extractModelIds(lines.slice(found.start, found.end + 1)) };
 }
 
-async function installInto(file, models, { port, apiKey }) {
-  assertInstallArgs(models, { port, apiKey }, 'DSH');
+async function installInto(file, models, { port, apiKey }, label) {
+  assertInstallArgs(models, { port, apiKey }, label);
 
   const block = buildBlock(models, { port, apiKey });
   // 读 → 套块 → 写前重读再套一次：DSH 可能正在跑、随时改写这个文件，
@@ -244,20 +321,19 @@ async function uninstallFrom(file) {
 }
 
 /**
- * 构造 DSH 接入目标。Target 形状见 docs/接口约定.md §14。
- * @param {object} [overrides] 测试接缝；overrides.patchFile 直接指定补丁文件路径，
- *                             优先级高于 OCF_DSH_PATCH 环境变量
+ * 构造一类 DSH 接入目标；两版共用配置读写逻辑，但各自只访问自己的 profile。
  */
-export function createDshTarget(overrides = {}) {
-  // 路径调用时现读：先 overrides.patchFile，再环境变量，最后真实默认路径
-  const file = () => overrides.patchFile ?? process.env.OCF_DSH_PATCH ?? defaultPatchPath();
+function createDshProfileTarget({ id, label, profile, patchEnv, overrides = {} }) {
+  // 路径调用时现读：先测试覆盖，再版本专属环境变量，最后 DSH_HOME 默认路径。
+  const file = () => overrides.patchFile ?? process.env[patchEnv] ?? defaultPatchPath(profile);
+  const profileDir = () => dirname(file());
   return {
-    id: 'dsh',
-    label: 'DSH',
+    id,
+    label,
 
-    /** DSH 装没装：配置目录存在就算装过（补丁文件可能还没生成） */
+    /** 只认当前版本已初始化的 profile 目录；空的 DSH_HOME 不算安装。 */
     detect() {
-      return existsSync(dirname(file()));
+      return isDirectory(profileDir());
     },
 
     /** 我们写入的模型清单。每次实读补丁文件，只认标记块里的 `- id: ` 行。 */
@@ -267,7 +343,10 @@ export function createDshTarget(overrides = {}) {
 
     /** 把模型写进 DSH，返回 { added, changed } */
     install(models, { port, apiKey } = {}) {
-      return installInto(file(), models, { port, apiKey });
+      if (!isDirectory(profileDir())) {
+        throw new BridgeError(`${label} 配置目录不存在，请先启动对应版本的 DSH。`, 400, 'dsh_profile_missing');
+      }
+      return installInto(file(), models, { port, apiKey }, label);
     },
 
     /** 摘除我们的标记块，返回 { removed, changed } */
@@ -275,4 +354,26 @@ export function createDshTarget(overrides = {}) {
       return uninstallFrom(file());
     },
   };
+}
+
+/** DSH 桌面版：兼容既有 id 与 OCF_DSH_PATCH 覆盖方式。 */
+export function createDshTarget(overrides = {}) {
+  return createDshProfileTarget({
+    id: 'dsh',
+    label: 'DSH 桌面版',
+    profile: 'desktop',
+    patchEnv: 'OCF_DSH_PATCH',
+    overrides,
+  });
+}
+
+/** DSH Web 版：使用独立 profile 和 OCF_DSH_WEB_PATCH 覆盖路径。 */
+export function createDshWebTarget(overrides = {}) {
+  return createDshProfileTarget({
+    id: 'dsh-web',
+    label: 'DSH Web 版',
+    profile: 'web',
+    patchEnv: 'OCF_DSH_WEB_PATCH',
+    overrides,
+  });
 }

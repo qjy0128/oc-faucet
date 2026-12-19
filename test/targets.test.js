@@ -33,6 +33,7 @@ async function withTempZcode(t, initial) {
     OCF_ZCODE_BUILTIN: join(dir, 'no-such-builtin.json'),
     OCF_ZCODE_RUNTIME: join(dir, 'no-such-runtime'),
     OCF_DSH_PATCH: join(targets, 'dsh', 'cordis.patch.yml'),
+    OCF_DSH_WEB_PATCH: join(targets, 'dsh-web', 'cordis.patch.yml'),
     OCF_QODER_SETTINGS: join(targets, 'qoder', 'settings.json'),
     OCF_QODERCN_SETTINGS: join(targets, 'qoder-cn', 'settings.json'),
     OCF_WORKBUDDY_MODELS: join(targets, 'workbuddy', 'models.json'),
@@ -83,10 +84,10 @@ const MODELS = [
 /* 注册表                                                                */
 /* ------------------------------------------------------------------ */
 
-test('注册表：默认收编 Magpie + 十个目标，目标实现同一组接口', () => {
+test('注册表：默认收编 Magpie + 十一个目标，目标实现同一组接口', () => {
   const targets = createTargets();
   assert.deepEqual(targets.map((x) => x.id), [
-    'magpie', 'zcode', 'dsh', 'qoder', 'qoder-cn', 'workbuddy', 'codebuddy', 'pi', 'kimi', 'claude', 'codex',
+    'magpie', 'zcode', 'dsh', 'dsh-web', 'qoder', 'qoder-cn', 'workbuddy', 'codebuddy', 'pi', 'kimi', 'claude', 'codex',
   ]);
   for (const target of targets) {
     assert.ok(target.label, `${target.id} 要有显示名`);

@@ -19,6 +19,7 @@ function isolatedTargetEnv(dir) {
     OCF_ZCODE_BUILTIN: join(targets, 'zcode', 'builtin.json'),
     OCF_ZCODE_RUNTIME: join(targets, 'zcode', 'runtime'),
     OCF_DSH_PATCH: join(targets, 'dsh', 'cordis.patch.yml'),
+    OCF_DSH_WEB_PATCH: join(targets, 'dsh-web', 'cordis.patch.yml'),
     OCF_QODER_SETTINGS: join(targets, 'qoder', 'settings.json'),
     OCF_WORKBUDDY_MODELS: join(targets, 'workbuddy', 'models.json'),
     OCF_CODEBUDDY_MODELS: join(targets, 'codebuddy', 'models.json'),

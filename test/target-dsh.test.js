@@ -1,8 +1,8 @@
 /**
  * DSH（DeepSeek Harness）接入目标的测试。
  *
- * DSH 的自定义供应商配置在 ~/.dsh/profiles/desktop/cordis.patch.yml，
- * 测试用 OCF_DSH_PATCH 把它指到临时目录，绝不碰真实 HOME。
+ * DSH 桌面版和 Web 版配置分别在 profiles/desktop 与 profiles/web，
+ * 测试用临时 DSH_HOME 和覆盖路径，绝不碰真实 HOME。
  * 路径是调用时现读环境变量的，不需要查询串绕模块缓存。
  * 全程不联网、不起进程。
  */
@@ -13,26 +13,38 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createDshTarget } from '../src/target-dsh.js';
+import { createDshTarget, createDshWebTarget } from '../src/target-dsh.js';
 
 /**
- * 每个测试一个临时目录；makeDir=false 用来模拟「DSH 根本没装」。
- * @returns {Promise<{dir:string, confDir:string, file:string}>}
+ * 每个测试一个临时目录；按需创建两个版本的 profile 目录。
+ * @returns {Promise<{dir:string, dshHome:string, confDir:string, webDir:string, file:string, webFile:string}>}
  */
-async function withTempDsh(t, { initial, makeDir = true } = {}) {
+async function withTempDsh(t, { initial, initialWeb, makeDir = true, makeWebDir = false, makeHomeDir = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'oc-dsh-'));
-  const confDir = join(dir, 'desktop');
+  const dshHome = join(dir, 'dsh-home');
+  const profiles = join(dshHome, 'profiles');
+  const confDir = join(profiles, 'desktop');
+  const webDir = join(profiles, 'web');
+  if (makeHomeDir) await mkdir(dshHome, { recursive: true });
   if (makeDir) await mkdir(confDir, { recursive: true });
+  if (makeWebDir) await mkdir(webDir, { recursive: true });
   const file = join(confDir, 'cordis.patch.yml');
+  const webFile = join(webDir, 'cordis.patch.yml');
   if (initial !== undefined) await writeFile(file, initial);
-  const saved = process.env.OCF_DSH_PATCH;
+  if (initialWeb !== undefined) await writeFile(webFile, initialWeb);
+  const envKeys = ['DSH_HOME', 'OCF_DSH_PATCH', 'OCF_DSH_WEB_PATCH'];
+  const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.DSH_HOME = dshHome;
   process.env.OCF_DSH_PATCH = file;
+  process.env.OCF_DSH_WEB_PATCH = webFile;
   t.after(async () => {
-    if (saved === undefined) delete process.env.OCF_DSH_PATCH;
-    else process.env.OCF_DSH_PATCH = saved;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(dir, { recursive: true, force: true });
   });
-  return { dir, confDir, file };
+  return { dir, dshHome, confDir, webDir, file, webFile };
 }
 
 /** 推理模型：有 none/low/high 三档、能看图、200k 上下文 */
@@ -108,9 +120,136 @@ test('detect：配置目录存在即视为已安装（补丁文件在不在都�
   assert.equal(target.detect(), true);
 });
 
-test('detect：连配置目录都没有才算没安装', async (t) => {
-  await withTempDsh(t, { makeDir: false });
-  assert.equal(createDshTarget().detect(), false);
+test('detect：空的 DSH_HOME 不算安装，profile 路径是文件也不算目录', async (t) => {
+  const { dshHome, confDir } = await withTempDsh(t, { makeDir: false });
+  const desktop = createDshTarget();
+  const web = createDshWebTarget();
+  assert.equal(existsSync(dshHome), true, '空 .dsh 根目录存在');
+  assert.equal(desktop.detect(), false, '桌面 profile 尚未初始化');
+  assert.equal(web.detect(), false, 'Web profile 尚未初始化');
+
+  await mkdir(join(dshHome, 'profiles'), { recursive: true });
+  await writeFile(confDir, 'profile path is a file');
+  assert.equal(desktop.detect(), false, '同名普通文件不能冒充 profile 目录');
+});
+
+test('detect：只识别对应版本的 profile 目录', async (t) => {
+  const { confDir, webDir } = await withTempDsh(t, { makeDir: false, makeWebDir: true });
+  assert.equal(createDshTarget().detect(), false, '只有 Web profile');
+  assert.equal(createDshWebTarget().detect(), true, 'Web profile 存在');
+
+  await mkdir(confDir, { recursive: true });
+  assert.equal(createDshTarget().detect(), true, '新增桌面 profile 后桌面版可检测');
+  assert.equal(createDshWebTarget().detect(), true, '桌面版变化不影响 Web 检测');
+});
+
+test('install：对应 profile 未初始化时直接调用也不创建目录', async (t) => {
+  const { confDir, webDir } = await withTempDsh(t, { makeDir: false });
+  assert.throws(
+    () => createDshTarget().install([CHAT], { port: 41982, apiKey: 'k' }),
+    /DSH 桌面版 配置目录不存在/,
+  );
+  assert.throws(
+    () => createDshWebTarget().install([CHAT], { port: 41982, apiKey: 'k' }),
+    /DSH Web 版 配置目录不存在/,
+  );
+  assert.equal(existsSync(confDir), false);
+  assert.equal(existsSync(webDir), false);
+});
+
+test('路径：DSH_HOME 支持 ~ 展开，纯空白回退到默认目录', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'oc-dsh-home-'));
+  const fakeHome = join(dir, 'home');
+  const desktopDir = join(fakeHome, '.dsh', 'profiles', 'desktop');
+  await mkdir(desktopDir, { recursive: true });
+  const envKeys = ['HOME', 'USERPROFILE', 'DSH_HOME', 'OCF_DSH_PATCH', 'OCF_DSH_WEB_PATCH'];
+  const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  process.env.DSH_HOME = '~/.dsh';
+  delete process.env.OCF_DSH_PATCH;
+  delete process.env.OCF_DSH_WEB_PATCH;
+  t.after(async () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  assert.equal(createDshTarget().detect(), true, '~/.dsh 展开到测试 HOME');
+  assert.equal(createDshWebTarget().detect(), false, '没有创建 Web profile');
+  process.env.DSH_HOME = '   ';
+  assert.equal(createDshTarget().detect(), true, '空白 DSH_HOME 使用默认 ~/.dsh');
+});
+
+test('路径：桌面版 patchFile 覆盖优先于环境变量', async (t) => {
+  const { dir } = await withTempDsh(t);
+  const overrideDir = join(dir, 'desktop-override');
+  await mkdir(overrideDir, { recursive: true });
+  const overrideFile = join(overrideDir, 'cordis.patch.yml');
+  const target = createDshTarget({ patchFile: overrideFile });
+  assert.equal(target.detect(), true);
+  await target.install([CHAT], { port: 41982, apiKey: 'override-key' });
+  assert.ok((await readFile(overrideFile, 'utf8')).includes('override-key'));
+  assert.equal(existsSync(join(dir, 'dsh-home', 'profiles', 'desktop', 'cordis.patch.yml')), false);
+});
+
+test('web only：状态和写入只走 Web profile，不能替桌面版建目录', async (t) => {
+  const { confDir, webDir, webFile } = await withTempDsh(t, { makeDir: false, makeWebDir: true });
+  const desktop = createDshTarget();
+  const web = createDshWebTarget();
+  assert.equal(desktop.detect(), false);
+  assert.equal(web.detect(), true);
+  assert.deepEqual(await desktop.status(), { written: false, models: [] });
+  assert.deepEqual(await web.status(), { written: false, models: [] });
+
+  assert.throws(
+    () => desktop.install([CHAT], { port: 41982, apiKey: 'desktop-test-key' }),
+    /DSH 桌面版 配置目录不存在/,
+  );
+  assert.equal(existsSync(confDir), false, '不替未初始化的桌面版创建目录');
+
+  await web.install([CHAT], { port: 41982, apiKey: 'web-test-key' });
+  const webContent = await readFile(webFile, 'utf8');
+  assert.ok(webContent.includes('web-test-key'));
+  assert.ok(!webContent.includes('desktop-test-key'));
+  assert.deepEqual(await web.status(), { written: true, models: ['opencode/quick-chat'] });
+  assert.deepEqual(await desktop.uninstall(), { removed: 0, changed: false });
+  assert.equal(await readFile(webFile, 'utf8'), webContent, '桌面版移除不碰 Web 文件');
+
+  assert.deepEqual(await web.uninstall(), { removed: 1, changed: true });
+  assert.deepEqual(await web.status(), { written: false, models: [] });
+});
+
+test('双版隔离：各自读写、移除，已有配置保持原样', async (t) => {
+  const originalDesktop = '# 桌面版原配置\n- id: desktop-plugin\n  name: desktop-package\n';
+  const originalWeb = '# Web 版原配置\n- id: web-plugin\n  name: web-package\n';
+  const { file, webFile } = await withTempDsh(t, {
+    initial: originalDesktop,
+    initialWeb: originalWeb,
+    makeWebDir: true,
+  });
+  const desktop = createDshTarget();
+  const web = createDshWebTarget();
+
+  await desktop.install([CHAT], { port: 41982, apiKey: 'desktop-test-key' });
+  const desktopInstalled = await readFile(file, 'utf8');
+  await web.install([REASONING], { port: 41982, apiKey: 'web-test-key' });
+  const webInstalled = await readFile(webFile, 'utf8');
+
+  assert.ok(desktopInstalled.includes('desktop-test-key'));
+  assert.ok(!desktopInstalled.includes('web-test-key'));
+  assert.ok(webInstalled.includes('web-test-key'));
+  assert.ok(!webInstalled.includes('desktop-test-key'));
+  assert.deepEqual(await desktop.status(), { written: true, models: ['opencode/quick-chat'] });
+  assert.deepEqual(await web.status(), { written: true, models: ['opencode/big-pickle'] });
+
+  await web.uninstall();
+  assert.equal(await readFile(webFile, 'utf8'), originalWeb, 'Web 移除后恢复自己的旧配置');
+  assert.equal(await readFile(file, 'utf8'), desktopInstalled, 'Web 移除不影响既有桌面配置');
+  await desktop.uninstall();
+  assert.equal(await readFile(file, 'utf8'), originalDesktop, '桌面移除后恢复自己的旧配置');
 });
 
 /* ------------------------------------------------------------------ */
@@ -238,6 +377,79 @@ test('install：原文件末尾没有换行也能正确接续，不与我们的�
   await createDshTarget().install([CHAT], { port: 41982, apiKey: 'k' });
   const text = await readFile(file, 'utf8');
   assert.ok(text.startsWith(`${original}\n# >>> oc-faucet >>>\n`), '先补换行再追加，标记从行首开始');
+});
+
+test('install/uninstall：混合换行的块外内容逐字节保留', async (t) => {
+  const original = '# CRLF comment\r\n- id: other-plugin\n  name: other-package\r\n';
+  const { file } = await withTempDsh(t, { initial: original });
+  const target = createDshTarget();
+  await target.install([CHAT], { port: 41982, apiKey: 'k' });
+  await target.uninstall();
+  assert.equal(await readFile(file, 'utf8'), original);
+});
+
+test('install/uninstall：DSH 空数组模板支持 CRLF、重写并逐字节恢复', async (t) => {
+  const original = [
+    '# DSH profile template',
+    '# Customize this profile in profile.yml',
+    '# Custom profiles are stored in profiles/',
+    '[]',
+    '',
+  ].join('\r\n');
+  const { file } = await withTempDsh(t, { initial: original });
+  const target = createDshTarget();
+
+  await target.install([CHAT], { port: 41982, apiKey: 'k' });
+  const first = await readFile(file, 'utf8');
+  assert.ok(first.includes('# oc-faucet: restore-empty-array: "[]\\r"\r\n'), '标记中记录原始空数组行和 CRLF');
+  assert.equal(first.replaceAll('\r\n', '').includes('\n'), false, '写入后不混入 LF');
+  assert.deepEqual(await target.status(), { written: true, models: ['opencode/quick-chat'] });
+
+  const unchanged = await target.install([CHAT], { port: 41982, apiKey: 'k' });
+  assert.equal(unchanged.changed, false, '同配置重写保持幂等');
+  assert.equal(await readFile(file, 'utf8'), first, '重复写入不改标记或换行');
+
+  await target.install([REASONING], { port: 41982, apiKey: 'k' });
+  const rewritten = await readFile(file, 'utf8');
+  assert.equal(rewritten.split('# oc-faucet: restore-empty-array:').length - 1, 1, '替换模型仍保留单份还原信息');
+  assert.equal(rewritten.replaceAll('\r\n', '').includes('\n'), false, '重写后仍只用 CRLF');
+  assert.deepEqual(await target.status(), { written: true, models: ['opencode/big-pickle'] });
+
+  await target.uninstall();
+  assert.equal(await readFile(file, 'utf8'), original, '卸载完整恢复官方模板');
+});
+
+test('uninstall：块外出现新配置时不恢复 [] 破坏配置', async (t) => {
+  const original = '# DSH profile template\n[]\n';
+  const { file } = await withTempDsh(t, { initial: original });
+  const target = createDshTarget();
+  await target.install([CHAT], { port: 41982, apiKey: 'k' });
+
+  const installed = await readFile(file, 'utf8');
+  await writeFile(file, `${installed}- id: external-plugin\n  name: external-package\n`);
+  await target.uninstall();
+
+  const after = await readFile(file, 'utf8');
+  assert.ok(after.includes('- id: external-plugin'), '外部新增项必须保留');
+  assert.ok(!after.includes('[]'), '其余内容已有列表项时不恢复空数组');
+  assert.ok(!after.includes('restore-empty-array'), '移除受管块时也清掉恢复标记');
+});
+
+test('uninstall：伪造的恢复标记不能写入任意配置文本', async (t) => {
+  const { file } = await withTempDsh(t, { initial: '# template\n[]\n' });
+  const target = createDshTarget();
+  await target.install([CHAT], { port: 41982, apiKey: 'k' });
+
+  const installed = await readFile(file, 'utf8');
+  await writeFile(file, installed.replace(
+    '# oc-faucet: restore-empty-array: "[]"',
+    '# oc-faucet: restore-empty-array: "apiKey: injected"',
+  ));
+  await target.uninstall();
+
+  const after = await readFile(file, 'utf8');
+  assert.ok(!after.includes('apiKey: injected'), '恢复信息只能接受单行空数组');
+  assert.ok(!after.includes('[]'), '无效恢复信息不得伪装回空数组');
 });
 
 test('install：幂等——同样的内容再装一次不写盘、不重复备份', async (t) => {

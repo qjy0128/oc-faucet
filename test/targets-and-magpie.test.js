@@ -8,13 +8,14 @@ import { createMagpieTarget, MAGPIE_OWNER, MAGPIE_PROVIDER_ID } from '../src/tar
 import { createTargets } from '../src/targets.js';
 import { Bridge } from '../src/main.js';
 
-test('createTargets registers Magpie plus all 10 AI coding clients', () => {
+test('注册表包含 Magpie 与 11 个 AI 编程目标', () => {
   const targets = createTargets();
   const ids = targets.map((t) => t.id);
   assert.deepEqual(ids, [
     'magpie',
     'zcode',
     'dsh',
+    'dsh-web',
     'qoder',
     'qoder-cn',
     'workbuddy',
