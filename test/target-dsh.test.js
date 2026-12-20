@@ -289,27 +289,27 @@ test('install：文件不存在时新建，内容逐字节符合约定形状，�
 
   const expected = [
     '# >>> oc-faucet >>>',
-    '- id: "llm-pi-ai"',
-    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
-    '  config:',
-    '    providers:',
-    '      oc-faucet:',
-    '        displayName: "OC Faucet"',
-    '        api: anthropic-messages',
-    '        baseURL: "http://127.0.0.1:41982"',
-    '        headers:',
-    '          x-api-key: "oc-secret"',
-    '        compat:',
-    '          forceAdaptiveThinking: true',
-    '        models:',
-    '          - id: "opencode/big-pickle"',
-    '            name: "OC · big-pickle"',
-    '            contextWindow: 200000',
-    '            input: [text, image]',
-    '            reasoningEfforts:',
-    '              off:',
-    '              low: low',
-    '              high: high',
+    '- insert:',
+    '  - id: "oc-faucet-provider"',
+    '    name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+    '    config:',
+    '      provider: "oc-faucet"',
+    '      displayName: "OC Faucet"',
+    '      api: anthropic-messages',
+    '      baseURL: "http://127.0.0.1:41982"',
+    '      headers:',
+    '        x-api-key: "oc-secret"',
+    '      compat:',
+    '        forceAdaptiveThinking: true',
+    '      models:',
+    '        - id: "opencode/big-pickle"',
+    '          name: "OC · big-pickle"',
+    '          contextWindow: 200000',
+    '          input: [text, image]',
+    '          reasoningEfforts:',
+    '            off:',
+    '            low: low',
+    '            high: high',
     '# <<< oc-faucet <<<',
     '',
   ].join('\n');
@@ -323,9 +323,9 @@ test('install：reasoningEfforts 按各模型真实档位生成，非推理模�
   const text = await readFile(file, 'utf8');
 
   // 有 none 档的模型：off（值留空 = 发 thinking:{type:disabled}）+ 其余档位原样
-  assert.match(text, /reasoningEfforts:\n {14}off:\n {14}low: low\n {14}high: high\n/);
+  assert.match(text, /reasoningEfforts:\n {12}off:\n {12}low: low\n {12}high: high\n/);
   // 没有 none 档的推理模型：不写 off，其余档位原样
-  assert.match(text, /reasoningEfforts:\n {14}minimal: minimal\n {14}medium: medium\n/);
+  assert.match(text, /reasoningEfforts:\n {12}minimal: minimal\n {12}medium: medium\n/);
 
   // 非推理模型那一节：完全没有 reasoningEfforts，没有 contextWindow，input 只有 text
   const chatSection = text.split('- id: "opencode/quick-chat"')[1];
@@ -351,7 +351,7 @@ test('install：只有 none 档的模型整个 reasoningEfforts 节不写（只�
 
   // none + 其它档：off 照样写（值留空），其它档位原样在
   const reasoningSection = text.split('- id: "opencode/big-pickle"')[1];
-  assert.match(reasoningSection, /reasoningEfforts:\n {14}off:\n {14}low: low\n {14}high: high\n/);
+  assert.match(reasoningSection, /reasoningEfforts:\n {12}off:\n {12}low: low\n {12}high: high\n/);
 });
 
 test('install：已有内容（含别人手写的 llm-pi-ai 节）逐字节保留，我们的块独立追加', async (t) => {
@@ -367,8 +367,63 @@ test('install：已有内容（含别人手写的 llm-pi-ai 节）逐字节保�
     text.indexOf('- id: llm-pi-ai') < text.indexOf('# >>> oc-faucet >>>'),
     '手写的 llm-pi-ai 节在前、我们的块在后，互不干扰',
   );
+  const managed = text.slice(text.indexOf('# >>> oc-faucet >>>'), text.indexOf('# <<< oc-faucet <<<') + '# <<< oc-faucet <<<'.length);
+  assert.match(managed, /- insert:\n  - id: "oc-faucet-provider"\n    name: "@deepseek-ai\/dsh-llm-pi-ai\/provider"/);
+  assert.ok(!managed.includes('- id: "llm-pi-ai"'), '受管块不再重复写顶层 llm-pi-ai 插件节');
   // status 只认我们标记块里的模型，手写的节不算
   assert.deepEqual(await target.status(), { written: true, models: ['opencode/quick-chat'] });
+});
+
+test('Web：已有第三方 llm-pi-ai 节时只追加 provider row，移除后完整恢复原文', async (t) => {
+  const original = `${USER_LLM_PI_AI}\n`;
+  const { webFile } = await withTempDsh(t, { makeDir: false, makeWebDir: true, initialWeb: original });
+  const target = createDshWebTarget();
+
+  await target.install([CHAT], { port: 41982, apiKey: 'web-provider-key' });
+  const installed = await readFile(webFile, 'utf8');
+  assert.ok(installed.startsWith(original), 'Web 原有的第三方插件节必须逐字节保留');
+  const managed = installed.slice(installed.indexOf('# >>> oc-faucet >>>'), installed.indexOf('# <<< oc-faucet <<<') + '# <<< oc-faucet <<<'.length);
+  assert.match(managed, /^# >>> oc-faucet >>>\n- insert:\n  - id: "oc-faucet-provider"\n    name: "@deepseek-ai\/dsh-llm-pi-ai\/provider"/);
+  assert.ok(!managed.includes('- id: "llm-pi-ai"'), 'Web 受管块不能覆盖或重复顶层 llm-pi-ai 节');
+  assert.deepEqual(await target.status(), { written: true, models: ['opencode/quick-chat'] });
+
+  await target.uninstall();
+  assert.equal(await readFile(webFile, 'utf8'), original, 'Web 移除后恢复第三方原文');
+});
+
+test('install：旧版受管 llm-pi-ai 块迁移为 provider row，卸载恢复第三方原文', async (t) => {
+  const legacyBlock = [
+    '# >>> oc-faucet >>>',
+    '- id: "llm-pi-ai"',
+    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+    '  config:',
+    '    providers:',
+    '      oc-faucet:',
+    '        displayName: "OC Faucet"',
+    '        api: anthropic-messages',
+    '        baseURL: "http://127.0.0.1:41982"',
+    '        headers:',
+    '          x-api-key: "old-key"',
+    '        models:',
+    '          - id: "opencode/old-model"',
+    '            name: "OC · old-model"',
+    '# <<< oc-faucet <<<',
+  ].join('\n');
+  const original = `${USER_LLM_PI_AI}\n${legacyBlock}\n`;
+  const { file } = await withTempDsh(t, { initial: original });
+  const target = createDshTarget();
+
+  await target.install([CHAT], { port: 41982, apiKey: 'new-key' });
+  const migrated = await readFile(file, 'utf8');
+  assert.ok(migrated.startsWith(`${USER_LLM_PI_AI}\n`), '迁移不能改动块外第三方原文');
+  const managed = migrated.slice(migrated.indexOf('# >>> oc-faucet >>>'), migrated.indexOf('# <<< oc-faucet <<<') + '# <<< oc-faucet <<<'.length);
+  assert.match(managed, /^# >>> oc-faucet >>>\n- insert:\n  - id: "oc-faucet-provider"/);
+  assert.ok(!managed.includes('- id: "llm-pi-ai"'), '迁移后的受管块不再含旧插件节');
+  assert.ok(!managed.includes('old-model'), '迁移应清掉旧受管块模型');
+  assert.deepEqual(await target.status(), { written: true, models: ['opencode/quick-chat'] });
+
+  await target.uninstall();
+  assert.equal(await readFile(file, 'utf8'), `${USER_LLM_PI_AI}\n`, '卸载只移除新受管块并保留第三方原文');
 });
 
 test('install：原文件末尾没有换行也能正确接续，不与我们的块粘连', async (t) => {

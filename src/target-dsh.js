@@ -5,16 +5,17 @@
  *   ~/.dsh/profiles/desktop/cordis.patch.yml
  *   ~/.dsh/profiles/web/cordis.patch.yml
  * 这个文件顶层是一个 YAML 数组，元素形如 `- id: <插件id> / name: <npm包名> / config: {...}`，
- * 用户自定义供应商挂在 `id: llm-pi-ai`（包名 '@deepseek-ai/dsh-llm-pi-ai'）的
- * `config.providers` 字典下。
+ * 用户自定义供应商既可能挂在 `id: llm-pi-ai`（包名 '@deepseek-ai/dsh-llm-pi-ai'）的
+ * `config.providers` 字典下，也可能通过 `- insert:` 加载独立的 provider row。
  *
  * 难点在于：DSH 运行时自己也会改写这个文件，而且配置热生效。所以这里**不做通用 YAML
  * 解析**（项目零依赖），改用「受管块」策略：我们写的整块内容用一对标记注释包起来——
  *   # >>> oc-faucet >>>
- *   ...（完整的一个 llm-pi-ai 数组元素，内含 providers.oc-faucet）...
+ *   ...（一个 `llm-pi-ai/provider` 数组元素，内含 config.provider）...
  *   # <<< oc-faucet <<<
  * install：块已存在就整块替换，不存在就追加到文件尾；遇到 DSH 的空数组模板时替换 `[]`，
- *         并在受管块里记录原行，卸载时恢复；
+ *         并在受管块里记录原行，卸载时恢复；受管块使用 llm-pi-ai 的独立 provider row，
+ *         不重复写入顶层 `id: llm-pi-ai` 插件节；
  * uninstall：整块删除或恢复空数组模板；
  * 除此之外的内容逐字节保留——DSH 自己写的、用户手写的（哪怕也是 llm-pi-ai 节）都不动，
  * 不合并、不搬迁。
@@ -38,11 +39,14 @@ const BLOCK_BEGIN = '# >>> oc-faucet >>>';
 const BLOCK_END = '# <<< oc-faucet <<<';
 const RESTORE_EMPTY_ARRAY = '# oc-faucet: restore-empty-array: ';
 
-/** 自定义供应商要挂的插件节 id 与包名（DSH 的约定，逐字照抄） */
+/** 旧版受管块里的插件节 id，保留用于识别和迁移旧配置 */
 const PLUGIN_ID = 'llm-pi-ai';
-const PLUGIN_NAME = '@deepseek-ai/dsh-llm-pi-ai';
 
-/** 我们在 providers 字典下的键名 */
+/** llm-pi-ai 的独立 provider row 标识，避免覆盖用户已有的插件节 */
+const PROVIDER_ROW_ID = 'oc-faucet-provider';
+const PROVIDER_ROW_NAME = '@deepseek-ai/dsh-llm-pi-ai/provider';
+
+/** 我们在 llm-pi-ai 里的供应商键名 */
 const PROVIDER_KEY = 'oc-faucet';
 
 /** DSH_HOME 默认指向 ~/.dsh；支持常见的 ~ 与 ~/ 子路径写法。 */
@@ -131,42 +135,42 @@ function yamlQuote(value) {
 function buildBlock(models, { port, apiKey }) {
   const lines = [
     BLOCK_BEGIN,
-    `- id: ${yamlQuote(PLUGIN_ID)}`,
-    `  name: ${yamlQuote(PLUGIN_NAME)}`,
-    '  config:',
-    '    providers:',
-    `      ${PROVIDER_KEY}:`,
-    `        displayName: ${yamlQuote('OC Faucet')}`,
-    '        api: anthropic-messages',
-    `        baseURL: ${yamlQuote(`http://127.0.0.1:${port}`)}`,
-    '        headers:',
-    `          x-api-key: ${yamlQuote(apiKey)}`,
-    '        compat:',
-    '          forceAdaptiveThinking: true',
+    '- insert:',
+    `  - id: ${yamlQuote(PROVIDER_ROW_ID)}`,
+    `    name: ${yamlQuote(PROVIDER_ROW_NAME)}`,
+    '    config:',
+    `      provider: ${yamlQuote(PROVIDER_KEY)}`,
+    `      displayName: ${yamlQuote('OC Faucet')}`,
+    '      api: anthropic-messages',
+    `      baseURL: ${yamlQuote(`http://127.0.0.1:${port}`)}`,
+    '      headers:',
+    `        x-api-key: ${yamlQuote(apiKey)}`,
+    '      compat:',
+    '        forceAdaptiveThinking: true',
   ];
   if (models.length === 0) {
     // 空清单也要写成合法 YAML：留一个悬空的 `models:` 会被解析成 null
-    lines.push('        models: []');
+    lines.push('      models: []');
   } else {
-    lines.push('        models:');
+    lines.push('      models:');
     for (const m of models) {
-      lines.push(`          - id: ${yamlQuote(m.id)}`);
-      lines.push(`            name: ${yamlQuote(`OC · ${m.name ?? m.id}`)}`);
+      lines.push(`        - id: ${yamlQuote(m.id)}`);
+      lines.push(`          name: ${yamlQuote(`OC · ${m.name ?? m.id}`)}`);
       if (Number.isFinite(m?.contextWindow) && m.contextWindow > 0) {
-        lines.push(`            contextWindow: ${m.contextWindow}`);
+        lines.push(`          contextWindow: ${m.contextWindow}`);
       }
-      lines.push(`            input: [text${m?.images === true ? ', image' : ''}]`);
+      lines.push(`          input: [text${m?.images === true ? ', image' : ''}]`);
       const effort = describeReasoning(m);
       // llm-pi-ai 的 schema 只允许 off 键的值为 null，且整张表「只有 off 一个键」非法
       // （offers no level beyond "off"）。所以只有 none 档的模型（能关思考但没档位可调）
       // 整个 reasoningEfforts 节都不写，而不是写一张只有 off 的表。
       const levels = effort.supportedEfforts.filter((e) => e !== 'none');
       if (levels.length > 0) {
-        lines.push('            reasoningEfforts:');
+        lines.push('          reasoningEfforts:');
         // 有 none 档 = 能关思考：off 的值留空，DSH 会发 thinking:{type:disabled}
-        if (effort.canDisableThinking) lines.push('              off:');
+        if (effort.canDisableThinking) lines.push('            off:');
         for (const e of levels) {
-          lines.push(`              ${e}: ${e}`);
+          lines.push(`            ${e}: ${e}`);
         }
       }
     }
@@ -242,7 +246,7 @@ function spliceUninstall(content) {
 }
 
 /**
- * 从受管块里提取模型 id：认 `- id: ` 行，跳过插件节自己的 llm-pi-ai。
+ * 从受管块里提取模型 id：认 `- id: ` 行，跳过旧插件节和新 provider row 自己的 id。
  * 新写入的块 id 是双引号标量（见 yamlQuote），要解开转义；
  * 旧版本写下的裸标量块也照认，免得升级后状态显示「未写入」。
  */
@@ -259,7 +263,7 @@ function extractModelIds(blockLines) {
         continue; // 引号串坏到解不开，跳过这行，别让状态读取炸掉
       }
     }
-    if (id && id !== PLUGIN_ID) ids.push(id);
+    if (id && id !== PLUGIN_ID && id !== PROVIDER_ROW_ID) ids.push(id);
   }
   return ids;
 }
