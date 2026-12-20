@@ -129,3 +129,13 @@ test('Windows / Linux 隐藏并移除默认窗口菜单栏，macOS 保留全局�
   assert.match(main, /win\.removeMenu\(\)/);
   assert.match(main, /Menu\.setApplicationMenu\(null\)/);
 });
+
+test('桌面应用只允许一个进程，重复打开时提示并聚焦已有窗口', () => {
+  const lockAt = main.indexOf('const gotSingleInstanceLock = app.requestSingleInstanceLock();');
+  const readyAt = main.indexOf('app.whenReady().then(async () => {');
+  assert.ok(lockAt >= 0 && lockAt < readyAt, '单实例锁要在 Electron ready 前申请');
+  assert.match(main, /dialog\.showErrorBox\('OC Faucet', '当前软件已在运行中'\)\s*;\s*app\.quit\(\)/);
+  assert.match(main, /app\.on\('second-instance'/);
+  assert.match(main, /win\.show\(\);\s*win\.focus\(\);/);
+  assert.match(main, /if \(!gotSingleInstanceLock\) return;/);
+});

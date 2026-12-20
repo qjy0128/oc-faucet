@@ -10,9 +10,27 @@
  * 这一对通道显式读改（用户已确认的有意取舍），状态推送里不携带。
  * 它能做的只有下面 IPC_CHANNELS 里列出的那几件事。
  */
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, dialog } = require('electron');
 const path = require('node:path');
 const { createUpdater } = require('./updater.cjs');
+
+// 应用只能保留一个进程。Windows 上从快捷方式重复打开时，第二个进程给出明确提示后退出。
+// requestSingleInstanceLock 必须在 app.whenReady() 之前调用，才能拦截启动阶段的重复进程。
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  // 等 Electron ready 后再弹窗，确保 Windows 上的提示可靠显示。
+  app.whenReady().then(() => {
+    dialog.showErrorBox('OC Faucet', '当前软件已在运行中');
+    app.quit();
+  });
+} else {
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+}
 
 /** 允许的 IPC 通道。只有这些会被接。 */
 const IPC_CHANNELS = [
@@ -391,6 +409,7 @@ function registerIpc() {
 }
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   if (process.platform !== 'darwin') {
     Menu.setApplicationMenu(null);
   }
